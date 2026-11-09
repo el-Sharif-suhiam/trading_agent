@@ -99,10 +99,20 @@ def audit(model, cfg, train_ds, device, n_envs=16, steps=256):
                     "absmean": float(np.abs(v).mean())}
     total_std = np.sqrt(sum(stats[k]["std"] ** 2 for k in stats if k != "base"))
     money = stats["base"]
+    # phase-3 addition: the std-only gate misses DETERMINISTIC drips
+    # (constant-mean terms have ~0 std but large episode sums — e.g. the
+    # old ecstasy/timing drips paid +0.56/episode in LOSING episodes while
+    # passing this gate). The mean-bias share exposes them.
+    shaped_mean = sum(abs(stats[k]["mean"]) for k in stats
+                      if k not in ("base", "_summary"))
+    money_mean = abs(money["mean"])
+    drip_share = shaped_mean / (shaped_mean + money_mean + 1e-30)
     stats["_summary"] = {
         "money_std_share": float(money["std"] ** 2 / (money["std"] ** 2 + total_std ** 2 + 1e-30)),
+        "shaped_mean_share": float(drip_share),
         "dominance_ok": bool(all(money["std"] >= 2.0 * stats[k]["std"] for k in stats
-                                 if k not in ("base", "_summary")))}
+                                 if k not in ("base", "_summary"))
+                             and drip_share <= 0.5)}
     return stats
 
 
@@ -128,8 +138,10 @@ def main():
         print(f"{k:11s} {v['mean']:+12.6f} {v['std']:10.6f} {v['absmean']:10.6f}")
     s = st["_summary"]
     print(f"\nmoney-term variance share: {s['money_std_share']*100:.1f}%")
-    print(f"dominance check (money std >= 2x every non-money term): "
-          f"{'PASS' if s['dominance_ok'] else 'FAIL'}")
+    print(f"shaped mean-bias share: {s['shaped_mean_share']*100:.1f}% "
+          f"(>50% = drips dominate the mean — phase-3 gate)")
+    print(f"dominance check (money std >= 2x every non-money term AND "
+          f"mean-bias <= 50%): {'PASS' if s['dominance_ok'] else 'FAIL'}")
     sys.exit(0 if s["dominance_ok"] else 1)
 
 
