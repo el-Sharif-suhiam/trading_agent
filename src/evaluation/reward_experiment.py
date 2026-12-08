@@ -42,6 +42,14 @@ VARIANTS = {
            "trend_patience_coef": 0.0, "ecstasy_cap": 0.0,
            "survival_bonus": 0.0, "peak_ambition_coef": 0.0,
            "timing_scale": 0.0, "ecstasy_scale": 0.0},   # lambda 2x
+    "B5": {"bleed_penalty": 0.012, "cash_drag": 0.0, "purity_coef": 0.0,
+           "trend_patience_coef": 0.0, "ecstasy_cap": 0.0,
+           "survival_bonus": 0.0, "peak_ambition_coef": 0.0,
+           "timing_scale": 0.0, "ecstasy_scale": 0.0},   # lambda 3x
+    "B6": {"bleed_penalty": 0.016, "cash_drag": 0.0, "purity_coef": 0.0,
+           "trend_patience_coef": 0.0, "ecstasy_cap": 0.0,
+           "survival_bonus": 0.0, "peak_ambition_coef": 0.0,
+           "timing_scale": 0.0, "ecstasy_scale": 0.0},   # lambda 4x
     "B4": {"bleed_penalty": 0.004, "cash_drag": 0.002, "purity_coef": 0.0,
            "trend_patience_coef": 0.0, "ecstasy_cap": 0.0,
            "survival_bonus": 0.0, "peak_ambition_coef": 0.0,
