@@ -134,7 +134,7 @@ class LiveEnv:
                  min_trade_fraction=0.02, episode_steps=512):
         self.symbol = symbol
         # underlying arrays GROW: we keep a reference the env reads through
-        self._features = features          # [rows, 95] (scaled)
+        self._features = features          # [rows, 99] (scaled, 94 market + 5 state)
         self._close = close                # [rows]
         # dummy env instance purely to reuse its _obs()/frame math; we set
         # the reset()-computed fields MANUALLY (reset() itself would redo
@@ -184,7 +184,13 @@ class LiveEnv:
 
     # ---------- growth ----------
     def append(self, scaled_row, close_price):
-        """One new closed candle (already scaled by LivePipeline.append)."""
+        """One new closed candle (already scaled by LivePipeline.append).
+
+        During catch-up this is called ONCE PER CANDLE in chronological
+        order — the incremental cumsum extension below matches env.step()'s
+        math exactly and stays correct across many successive appends:
+        `_csum_lo` is fixed, the array grows to cover each new index, and
+        `_csum_valid` tracks the last materialized absolute index."""
         self._features = np.vstack([self._features, scaled_row[None].astype(np.float32)])
         self._close = np.append(self._close, float(close_price))
         self.i = len(self._close) - 1
@@ -227,9 +233,16 @@ class LiveEnv:
         return self._env._obs()
 
     # ---------- decision + execution ----------
-    def act(self, model, device):
-        """Run the model on the current observation; returns target in [0,1]
-        (Beta mean policy — deterministic, same as evaluation)."""
+    def advance_hidden(self, model, device):
+        """Run the model on the current observation and update self.hidden —
+        WITHOUT any execution or account mutation (contract v2 section 8).
+
+        Used during catch-up: every missed candle must move the GRU memory
+        forward exactly as contiguous processing would, but the account must
+        only ever be touched by ONE real decision on the LATEST candle.
+        Returns the Beta mean (target in [0,1]) like act(), for callers that
+        want to inspect it; the intended catch-up use ignores it.
+        """
         import torch
         obs = self.observe()
         with torch.no_grad():
@@ -238,6 +251,13 @@ class LiveEnv:
             mean = (dist.concentration1 /
                     (dist.concentration1 + dist.concentration0)).item()
         return float(np.clip(mean, 0.0, 1.0))
+
+    def act(self, model, device):
+        """Real decision on the current candle: model forward (hidden
+        advanced) + the target in [0,1] (Beta mean, deterministic, same as
+        evaluation). Execution is NOT done here — the harness validates
+        through SafetyLayer first, then calls execute()."""
+        return self.advance_hidden(model, device)
 
     def execute(self, target):
         """Apply the model's target to the live account at current price.

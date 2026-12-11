@@ -122,15 +122,6 @@ def _v_wyckoff(high, low, close, volume):
     return np.clip(v, -1.0, 1.0)
 
 
-def _v_vsa(high, low, close, volume):
-    """VSA: effort (volume z) vs result (body/ATR) — climax reversal and
-    confirmation. effort-with-no-result against the trend flips the vote."""
-    eff = _z(volume, 200)
-    atr = np.maximum(_atr(high, low, close), 1e-9)
-    body = (close - np.roll(open_, 1) * 0 + close - close)  # placeholder
-    return None
-
-
 def _v_vsa(high, low, close, volume, open_):
     """VSA (real): effort = volume z-score; result = body/ATR. Effort with
     no result AGAINST the trend = climax (vote flips); effort confirming the

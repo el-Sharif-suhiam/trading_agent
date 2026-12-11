@@ -5,10 +5,11 @@ import torch
 
 from .dataset import AssetDataset
 from .model import TradingAgent
-from .model.ckpt import load_state_compat
+from .model.ckpt import load_state_compat, build_ckpt_metadata
 from .training.environment import SpotTradingEnv
 from .training.ppo import PPO
 from .evaluation import fair_eval
+from .distill import _xgb_artifact_id
 
 
 class Trainer:
@@ -171,14 +172,25 @@ class Trainer:
 
     # ---------- checkpoints ----------
     def _ckpt(self):
-        return {"model": self.model.state_dict(), "optimizer": self.ppo.opt.state_dict(),
-                "update": self.update_i, "best_val": self.best_val,
-                "stable_val": self.stable_val, "config": self.cfg,
-                "adapt": self.adapt,
-                "feature_count": self.train_ds.feature_count,
-                "state_dim": self.train_ds.feature_count + 5,
-                "metric_version": self.METRIC_VERSION,
-                "eval_history": self.eval_records[-200:]}
+        ck = {"model": self.model.state_dict(), "optimizer": self.ppo.opt.state_dict(),
+              "update": self.update_i, "best_val": self.best_val,
+              "stable_val": self.stable_val, "config": self.cfg,
+              "adapt": self.adapt,
+              "feature_count": self.train_ds.feature_count,
+              "state_dim": self.train_ds.feature_count + 5,
+              "metric_version": self.METRIC_VERSION,
+              "eval_history": self.eval_records[-200:]}
+        # contract v2 section 5: schema-aware metadata so every consumer can
+        # validate the input contract before loading weights
+        names = self.train_ds.feature_names
+        ck.update(build_ckpt_metadata(
+            feature_names=names,
+            market_count=self.train_ds.feature_count,
+            state_count=5,
+            cfg=self.cfg,
+            xgb_artifact_id=_xgb_artifact_id(self.cfg, self.cfg["processed_dir"]),
+            arch_version="v3"))
+        return ck
 
     def _save(self, name):
         torch.save(self._ckpt(), os.path.join(self.cfg["model_dir"], name))
@@ -193,7 +205,9 @@ class Trainer:
         ck = torch.load(path, map_location=self.device)
         # strip/add torch.compile's _orig_mod. prefix via the shared compat
         # util (same logic must serve save-time and every reader)
-        load_state_compat(self.model, ck["model"])
+        load_state_compat(self.model, ck["model"],
+                          expect_state_dim=self.train_ds.feature_count + 5,
+                          ckpt_path=path)
         if "optimizer" in ck:  # distilled checkpoints have no optimizer state
             self.ppo.opt.load_state_dict(ck["optimizer"])
             # Adam.load_state_dict restores the SAVED param_groups, which for
@@ -273,7 +287,7 @@ class Trainer:
         val_hist = [r["alpha"] for r in self.eval_records]
         pur_hist = [r["purity"] for r in self.eval_records]  # restored across resumes now
         print(f"device={self.device} assets={len(self.train_ds.assets)} "
-              f"features={self.train_ds.feature_count}+4 updates={cfg['updates']} "
+              f"features={self.train_ds.feature_count}+5 updates={cfg['updates']} "
               f"budget={budget or 'inf'}h  (touch {stop_file} to stop safely)")
         while self.update_i < cfg["updates"]:
             if os.path.exists(stop_file):

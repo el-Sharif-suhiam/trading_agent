@@ -13,45 +13,79 @@ def _make_df(n=300, seed=0):
                          "low": c*.98, "close": c, "volume": np.abs(rng.normal(1, .3, n))+.1})
 
 
+def _tiny_xgb_setup(df, train_rows):
+    """Shared helper: fit the purged walk-forward ensemble on a tiny synthetic
+    frame (schema v2 API) and return (oof, final_models, cfg)."""
+    from src.features.engine import FeatureEngine
+    from src.features.xgb_ensemble import fit_global_walkforward
+    cfg = {"xgb_random_seed": 42, "xgb_n_estimators": 30, "xgb_max_depth": 3,
+           "xgb_learning_rate": 0.1, "xgb_n_jobs": 2, "xgb_horizon": 24,
+           "xgb_fold_hours": 180, "xgb_min_history": 150,
+           "xgb_max_train_rows": 100000}
+    feat = FeatureEngine().transform(df)
+    assets = [{"symbol": "TEST/USDT", "features": feat, "close": df.close,
+               "datetime": df.datetime, "train_end_idx": train_rows}]
+    oof, models, meta = fit_global_walkforward(assets, cfg, horizon=24)
+    return oof, models, cfg
+
+
 def test_xgb_features_no_lookahead(tmp_path=None):
-    """XGBoost signal columns must be prefix-invariant: predictions on a
-    prefix must equal the prefix of predictions on the full series. Trees
-    score each row from its own features, but this test also catches any
-    accidental label/median leakage from beyond the cut."""
+    """Schema v2 (purged walk-forward): OOF predictions for a fold must not
+    change when FUTURE rows are appended after that fold's end — the real
+    anti-leakage invariant the old prefix test could not catch (fitting
+    provenance, not just transform math). Deep temporal invariants live in
+    tests/test_xgb_temporal.py; here we pin the cheap equivalent."""
     import numpy as np, pandas as pd
     from src.features.engine import FeatureEngine
-    from src.features.xgb_ensemble import fit_ensemble, transform_ensemble
+    from src.features.xgb_ensemble import fit_global_walkforward
     df = _make_df(600, seed=11)
     fe = FeatureEngine()
     feat = fe.transform(df)
     tr = 400
-    dm, vm, names = fit_ensemble(feat.iloc[:tr], df.close.iloc[:tr])
-    full = transform_ensemble(feat, df.close, dm, vm, names)
-    # cut the tail (the 'future') and re-transform — prefix must match
-    feat_cut = fe.transform(df.iloc[:350].reset_index(drop=True))
-    cut = transform_ensemble(feat_cut, df.close.iloc[:350], dm, vm, names)
-    np.testing.assert_allclose(full.values[:350], cut.values, atol=1e-6)
-    # model itself must never have seen rows beyond tr in FITTING:
-    # guaranteed by construction; verified indirectly by invariance above.
+    oof, models, cfg = _tiny_xgb_setup(df, tr)
+    full = oof["TEST/USDT"]
+    # FUTURE-MODIFICATION INVARIANCE: perturb all rows AFTER fold 1's end
+    # (rows >= 360, fold 1 covers ~[324,564) — perturb from 570) and re-run:
+    # fold-1 predictions (rows 326..350) must be bit-stable, proving no
+    # future information flows backwards through walk-forward fitting.
+    df2 = df.copy()
+    rng = np.random.default_rng(99)
+    df2.loc[df2.index[570:], "close"] *= 1.5
+    df2.loc[df2.index[570:], "volume"] = np.abs(rng.normal(5, 1, 30)) + .1
+    feat2 = fe.transform(df2)
+    oof2, _, _ = fit_global_walkforward(
+        [{"symbol": "TEST/USDT", "features": feat2, "close": df2.close,
+          "datetime": df2.datetime, "train_end_idx": tr}], cfg, horizon=24)
+    cut = oof2["TEST/USDT"]
+    # the perturbation must actually change the data (sanity)
+    assert not np.allclose(feat.values[580:], feat2.values[580:])
+    a = full.values[326:350]
+    b = cut.values[326:350]
+    assert np.isfinite(a).all() and np.isfinite(b).all(), \
+        "comparison window must be inside fold-1 predictions in both runs"
+    np.testing.assert_allclose(a, b, atol=1e-6, rtol=1e-5)
 
 
 def test_xgb_features_are_sane_signals(tmp_path=None):
-    """The three columns exist, are finite, and dir probability spans a
+    """Schema v2: exactly TWO xgb columns (xgb_dir_24, xgb_vol_24 — the
+    redundant xgb_edge is abolished), finite, in [0,1], and dir spans a
     meaningful range (a constant column would mean the trees are blind)."""
     import numpy as np, pandas as pd
     from src.features.engine import FeatureEngine
-    from src.features.xgb_ensemble import fit_ensemble, transform_ensemble
+    from src.features.xgb_ensemble import fit_global_walkforward, \
+        predict_with_artifact
     df = _make_df(800, seed=13)
     fe = FeatureEngine()
     feat = fe.transform(df)
-    dm, vm, names = fit_ensemble(feat.iloc[:500], df.close.iloc[:500])
-    sig = transform_ensemble(feat, df.close, dm, vm, names)
-    assert list(sig.columns) == ["xgb_dir_24", "xgb_edge", "xgb_vol"]
+    oof, models, _ = _tiny_xgb_setup(df, 500)
+    sig = predict_with_artifact(models, feat)
+    assert list(sig.columns) == ["xgb_dir_24", "xgb_vol_24"]
     assert np.isfinite(sig.values).all()
+    assert sig["xgb_dir_24"].between(0, 1).all()
+    assert sig["xgb_vol_24"].between(0, 1).all()
     assert sig["xgb_dir_24"].nunique() > 10, "dir signal must vary"
-    assert sig["xgb_vol"].between(0, 1).all() and sig["xgb_dir_24"].between(0, 1).all()
-    # edge is exactly 2*dir-1 by construction
-    np.testing.assert_allclose(sig["xgb_edge"], 2*sig["xgb_dir_24"]-1, atol=1e-6)
+    # the redundant edge column must NOT exist anywhere
+    assert "xgb_edge" not in sig.columns
 
 
 def test_features_no_future_fill():
@@ -483,6 +517,32 @@ def test_crisis_sampling_finds_crashes():
         crash_starts.add(s // 100)
     # the crash spans roughly indices 1500-2300 -> starts//100 in 15..22
     assert any(15 <= c <= 23 for c in crash_starts), f"crisis sampling missed crash: {sorted(crash_starts)}"
+
+
+def test_sample_margin_covers_xgb_warmup_reach():
+    """Contract v2 section 4.2: an episode start must clear the xgb warm-up
+    PLUS the full observation reach (weekly frame aggregates 1344 rows back):
+    s >= xgb_valid_idx + max(window, 1344). Catches the NaN-obs leak found
+    in integration (weekly rows reaching into warm-up rows)."""
+    import os, tempfile
+    from src.dataset import AssetDataset
+    d = tempfile.mkdtemp()
+    n = 4000
+    df = pd.DataFrame({"datetime": pd.date_range("2020-01-01", periods=n, freq="h", tz="UTC"),
+                       "close": np.linspace(100, 150, n)})
+    for col in ["f1", "f2"]:
+        df[col] = np.random.randn(n).astype(np.float32)
+    df.to_csv(os.path.join(d, "X_USDT_features.csv"), index=False)
+    pd.DataFrame([{"symbol": "X/USDT", "file": "X_USDT_features.csv",
+                   "start_idx": 0, "end_idx": n, "xgb_valid_idx": 720}]
+                 ).to_csv(os.path.join(d, "train_manifest.csv"), index=False)
+    ds = AssetDataset(d, "train", window=160)
+    assert ds.assets[0]["xgb_valid_idx"] == 720
+    m = max(160, 1344)
+    for _ in range(50):
+        a, s = ds.sample(np.random.default_rng(), steps=100, window=160)
+        assert s >= a["xgb_valid_idx"] + m, \
+            f"start {s} must clear xgb warm-up + obs reach ({a['xgb_valid_idx'] + m})"
 
 
 def test_regime_classifier():

@@ -37,11 +37,11 @@
 | المكوّن | الحالة |
 |---|---|
 | البيانات | 20 عملة 1h من 2020 (17 تدريب + 3 unseen) في `data/` — ICP بدأ من 2022-01-11 (حُذفت أول 8 أشهر بطلب المالك) |
-| الميزات | 92 ميزة/شمعة (`src/features/engine.py`) — خالية من تسريب المستقبل (مختبرة prefix-invariance) |
-| النموذج | GRU encoder للنافذة + GRU قرار (طبقتان) + رأسا Beta policy وValue — 301,635 باراميتر — `src/model/agent.py` |
+| الميزات | 94 ميزة سوق/شمعة عندما يكون xgb مفعّلاً = 92 أساسية (`src/features/engine.py`) + ميزتا XGBoost (`xgb_dir_24`, `xgb_vol_24`) — والملاحظة الكاملة 99 عموداً (94 سوق + 5 حالة محفظة) — خالية من تسريب المستقبل (مختبرة prefix-invariance) |
+| النموذج | encoder (MLP بمقاس 256) + بوابة أطر زمنية ديناميكية + انتباه عابر للأطر + GRU قرار (hidden 256 × 3 طبقات) + المراجِع Reviewer (GRU + انتباه سببي سبق-أحادي، residual صفر-البداية) + رأسا Beta policy وValue — `src/model/agent.py` (عدّ الباراميترات من الكود مباشرة — لا تعتمد على رقم قديم) |
 | التدريب | **جارٍ منذ 2026-09-18 (موجة 2.5)**: استُئنف فوق checkpoint `models/latest.pt` (update ~26526 — آخر حفظ). `best=19.30%` (قمة قديمة مبكرة)، `stable=6.84%` (مقياس استمراري قديم، منذ update ~550). الموجة 2.5 عدّلت ثلاث مرات نتيجةً للقياس المباشر (انظر "الموجات"): نفّذتها ثم كشفت أن dropount الشبكي يكسر حارس KL، فاستبدلته بـ obs_dropout في فضاء الملاحظة — التدريب الآن سليم (انظر أدناه) |
 | العقيدة | مزروعة كاملة (commit e26c993): نطاق تنفس حر 1.2%، نزيف تربيعي 0.35، نقاء 0.25، ذروات طموحة، نشوة RPE، توقيت جراحي hindsight-clean، نجاة من الانهيار، علاوة تفعيل، **بلا early-stop** |
-| الاختبارات | **41 اختبار ناجح** (26 نظام + 15 هارنس/إضافية) — `python -m pytest tests/ -q` — يجب أن تبقى خضراء دائماً |
+| الاختبارات | **74+ اختبار ناجح** (الرقم يتغير مع كل موجة — شغّل `python -m pytest tests/ -q` لترى العدد الحالي) — يجب أن تبقى خضراء دائماً |
 | التحكم | `./trainctl.sh {start|resume|stop|status|watch|ui|log|kill|help}` + لوحة curses حية `tui.py` |
 | الهارنس الحي | **مبني (ورقي)**: `./livectl.sh {collect|paper|stop|status|log|dlog|kill|help}` — جامع بيانات مستمر + حلقة ورقية ساعية (17 عملة أو اختيار)، استئناف بتّي، أمان كامل. **Live الحقيقي يبقى معطلاً حتى البوابات (قاعدة 14)** |
 | غير مبني بعد | controller.py الحية (هيكل فقط)، OrderManager التنفيذي (هيكل)، CCXT live adapter (مغلق عمداً حتى تفعيل صريح)، أي DEX adapter |
@@ -73,20 +73,35 @@ config/default.json       — كل الإعدادات (معاملات العقي
                             crisis_bias, entropy_coef=0.02, num_envs=32,
                             updates=40000, time_budget_hours=8,
                             + موجة 2.5: obs_noise=0.05, obs_dropout=0.1,
-                            weight_decay=1e-4, adapt_reset_on_resume=true — انظر الموجات)
+                            weight_decay=1e-4, adapt_reset_on_resume=true — انظر الموجات
+                            + مفاتيح XGBoost (عقد docs/CONTRACT_v2.md §9):
+                            xgb_enabled/horizon(24)/n_estimators(300)/max_depth(4)/
+                            learning_rate(0.05)/n_jobs(4)/random_seed(42)/
+                            fold_hours(720)/min_history(2000)/max_train_rows(150000))
 src/data.py               — تنزيل OHLCV من Binance spot عبر CCXT
                             (أمر: python -m src.data download ...)
                             ملاحظة تاريخية: load_markets يعمل بخيار fetchMarkets=['spot']
                             فقط (تجنب فشل fapi/dapi).
-src/dataset.py            — بناء manifests + scaler (على train فقط) + تقسيم
-                            70/15/15 زمنياً لكل عملة + sample() مع حارس النافذة
+src/dataset.py            — بناء على مرحلتين (عقد CONTRACT_v2.md §4): أولاً
+                            أصول التدريب (ميزات سببية → تقسيم 70/15/15 زمنياً →
+                            OOF بـ walk-forward مع purge → artifact عالمي →
+                            scaler على صفوف train >= xgb_valid_idx فقط) ثم
+                            أصول unseen (نفس الميزات + نفس الـ artifact العالمي
+                            المجمد + نفس الـ scaler). يولّد manifests + عمود
+                            xgb_valid_idx + data/processed/feature_schema.json.
+                            دلالات --unseen-symbols كما هي (ADA/DOT/LTC لا
+                            تدخل التدريب أبداً). sample() مع حارس النافذة
                             وcrisis_bias (عيّنة من مناطق انهيار ≥25% المكتشفة
                             ديناميكياً من close series).
                             أمر البناء: python -m src.dataset --raw-dir ... --processed-dir ... --unseen-symbols ADA/USDT DOT/USDT LTC/USDT
-src/features/engine.py    — الـ 92 ميزة. الممنوع المطلق: أي look-ahead
+src/features/engine.py    — الـ 92 ميزة الأساسية. الممنوع المطلق: أي look-ahead
                             (rolling center=True ممنوع — سبق وأن أزلناه).
                             مختبر بـ prefix-invariance — أبقِ الاختبار أخضر.
-src/model/agent.py        — TradingAgent: window-GRU encoder ثم decision-GRU.
+                            (الميزتان xgb_dir_24/xgb_vol_24 تُضافان فوقه من
+                            نموذج XGBoost العالمي — انظر CONTRACT_v2.md §1.)
+src/model/agent.py        — TradingAgent: encoder MLP (256) + بوابة أطر زمنية
+                            + انتباه عابر للأطر + GRU قرار (hidden 256 × 3
+                            طبقات) + المراجِع Reviewer (residual صفر-البداية).
                             الأشكال الحرجة: forward([B,1,W,F]) == forward_sequence([B,T,W,F])
                             خطوة بخطوة (مختبر — هذا كان أخطر bug في تاريخ
                             المشروع: كان GRU يمر عبر محور البيئات بدل الزمن).
@@ -97,7 +112,7 @@ src/training/environment.py — البيئة + العقيدة الكاملة (re
 src/training/ppo.py       — PPO بمحور صحيح env-major [N,T,...]، KL-guard
                             (max_kl=0.02)، advantage normalization.
 src/trainer.py            — محرك الجلسات: Trainer class + resume + time budget
-                            + validation كل 25 update (eval_every) + best.pt
+                            + validation كل eval_every update (حالياً 50) + best.pt
                             (قمة) + stable.pt (متوسط 10 امتحانات × نقاء —
                             **هذا الملف المهم للإنتاج**) + metrics.csv
                             + NO EARLY STOP (قاعدة مقدسة #6).
@@ -127,12 +142,14 @@ src/harness/              — state.py (StateStore JSON), decision.py
                             (DecisionEngine: predict(window, hidden) — جاهز
                             للاستخدام)، controller.py (هيكل — يحتاج بناء الحلقة
                             الحية هنا)، lifecycle.py (ثوابت المراحل).
-                            pipeline.py (LivePipeline: خام → 95 عموداً
-                            مطابقاً حرفياً لحمية التدريب — مُتحقق ذهبياً
-                            ضد كل الـ 17 ملف processed: أسوأ فرق 2.3e-5.
-                            أعمدة XGB تُحمّل من data/processed/xgb_*.joblib
-                            [يولّدها dataset.build الآن]، وغيابها = أصفار —
-                            لا ينهار أبداً).
+                            pipeline.py (LivePipeline تزايدية: خام → 99 عموداً
+                            مطابقاً حرفياً لحمية التدريب (94 سوق + 5 حالة).
+                            append تزايدية idempotent (شمعة مكررة = لا شيء،
+                            خارج الترتيب = ترفض) — عقد CONTRACT_v2.md §7.
+                            ميزتا XGBoost يُتنبأ بهما من artifact عالمي واحد
+                            data/processed/xgb_global.joblib (لا نماذج لكل
+                            عملة). غياب الـ artifact أو عدم توافقه = خطأ
+                            قاطع (FeatureSchemaError) — لا رجوع لأصفار أبداً).
                             live_env.py (LiveEnv+LiveAccount: غلاف حي فوق
                             SpotTradingEnv بنفس رياضيات _obs() وstep() تماماً
                             — بما فيه تكميم float32 للهدف. الاختبار الذهبي:
@@ -140,8 +157,16 @@ src/harness/              — state.py (StateStore JSON), decision.py
                             paper_trader.py (حلقة ورقية ساعية: شمعة →
                             ميزات → قرار → أمان → تنفيذ ورقي → حفظ.
                             استئناف بتّي من logs/paper/state.json — بما فيه
-                            waterfall. إعفاء بارد: أول دخول من كاش صافٍ
-                            يتجاوز حد 25% للأمر؛ بعده كل rebalance ملتزم).
+                            waterfall. الـ catch-up يعالج كل شمعة فائتة
+                            بالترتيب الزمني (تقدّم الحالة المخفية بلا تنفيذ
+                            ولا مسّ للحساب) ثم قرار واحد على أحدث شمعة فقط
+                            — عقد CONTRACT_v2.md §8. حماية الخسارة اليومية
+                            حقيقية (مرجع يوم UTC، محفوظة ومستعادة من
+                            state.json). رفض الشموع البالية (العمر = الآن −
+                            (فتح_الشمعة + الفريم)). سقف الأمر يسري على
+                            **أول أمر أيضاً** — لا إعفاء بارد: الهدف الضخم
+                            يقترب تدريجياً عبر الدورات (clip بخطوة
+                            max_order_fraction) دون أمر يكسر السقف أبداً).
                             collector.py (جامع بيانات مستمر: flock + شفاء
                             فجوات + شموع مغلقة فقط — يعمل حتى مع توقف
                             التداول، عين لا تنام).
@@ -152,9 +177,10 @@ src/mcp/server.py         — أدوات MCP: get_status, pause_trading, emergen
 src/live.py               — placeholder متعمد. الحلقة الحية تُبنى فوق harness.
 trainctl.sh               — كل تحكم التدريب من التيرمينال (read help).
 tui.py                    — لوحة curses (q خروج، p إيقاف عرض — لا يوقف تدريب).
-tests/test_system.py      — 20 اختبار. tests/test_harness.py — 14 اختبار
-                            (أخطرها: تطابق obs الحية مع بيئة التدريب
-                            بتّاً). القاعدة: أي تعديل بلا اختبار جديد
+tests/                     — (ملاحظة: الوكيل A/B/C/D يضيف ملفات اختبار جديدة
+                            لكل وحدة — شغّل pytest لترى الملفات والعدد الحالي).
+                            أخطرها: تطابق obs الحية مع بيئة التدريب
+                            بتّاً. القاعدة: أي تعديل بلا اختبار جديد
                             له = ممنوع. أي اختبار أحمر = توقف وأصلح فوراً.
 ```
 
@@ -174,9 +200,9 @@ tests/test_system.py      — 20 اختبار. tests/test_harness.py — 14 اخ
    - `obs_dropout` (0.1): تصفير عشوائي لكسر من خلايا **الميزات فقط** (dropout في فضاء الملاحظة) — بيئة تدريب فقط، الافتراضي 0.0. **درس مُقاس لا افتراض**: جرّبنا أولاً dropoutَ شبكياً (GRU + رأس القرار، 0.15) فاكتشفنا أنه **يكسر حارس KL في PPO** — قناعا dropout مختلفان لنفس الأوزان يولّدان KL≈1.7 مقابل سقف 0.02، فأُلغيت كل التحديثات (ent=0.0 وn_updates=0 — تدريب متجمد أشد ضرراً من عدمه). التنظيم يجب أن يبقى في **فضاء الملاحظة** حيث يتطبخ في الـ obs المخزّنة فيرى الحارسُ مدخلات متطابقة للـ old/new logprobs فيقيس الانجراف الحقيقي فقط (بعد الإصلاح: KL نفس الأوزان = 0.0 بالضبط).
    - `weight_decay` (1e-4): Adam L2. **فخ موثق**: `Adam.load_state_dict` يسترجع param_groups المحفوظة (فى الشيكات القديمة 0.0) — المدرب يعيد التأكيد على القيمة مباشرة بعد الاستئناف (متحقق: param_groups تحمل 0.0001 بعد التحميل).
    - `adapt_reset_on_resume` (true): إعادة تعيين حالة adapt **للمرات** (LR 1/1، entropy 1/1) — الحالة القديمة علقت عند قاع ×1/16 وسقف ×4 من عصر الحفظ وستجوع التدريب الجديد؛ الأوزان المكتسبة لا تُلمس.
-   - كلها مفاتيح في `config/default.json`؛ السلامة: كل البنّائين يبدؤون 0.0 فالشيكات القديمة تُحمّل بلا تغيير (متحقق: صفر أعمدة زائدة/ناقصة في state_dict، والنموذج بلا أي طبقة Dropout — اختبار `test_model_has_no_stochastic_layers_keeps_ppo_kl_guard_sane` يمنع عودة dropout للشبكة). اختبارات جديدة خضراء — الإجمالي 41.
+   - كلها مفاتيح في `config/default.json`؛ السلامة: كل البنّائين يبدؤون 0.0 فالشيكات القديمة تُحمّل بلا تغيير (متحقق: صفر أعمدة زائدة/ناقصة في state_dict، والنموذج بلا أي طبقة Dropout — اختبار `test_model_has_no_stochastic_layers_keeps_ppo_kl_guard_sane` يمنع عودة dropout للشبكة). شغّل `pytest tests/ -q` لترى العدد الحالي للاختبارات الخضراء.
    - **دليل الشفاء الفوري**: بعد الإصلاح عاد `kl` من 1.7 إلى 0.017–0.020 (داخل نطاق الثقة) و`ent` من 0 إلى -0.7..-0.9 واستؤنف التعلم الصحيح فوق checkpoint 26547.
-4. **إن ركد رغم كل ذلك**: اعرض على المالك خيار ترقية الشبكة (hidden 128→256) مع distillation: النموذج القديم يدرّب الجديد (teacher logits) قبل الاستبدال — لا يضيع شيء. **قرار المالك مطلوب قبل هذه — ليست قرارك.**
+4. **إن ركد رغم كل ذلك**: اعرض على المالك خيار ترقية معمارية أعمق (فوق الـ 256×3 الحالية) مع distillation: النموذج القديم يدرّب الجديد (teacher logits) قبل الاستبدال — لا يضيع شيء. **قرار المالك مطلوب قبل هذه — ليست قرارك.**
 
 ### بعدها — البوابات (ترتيب إلزامي):
 ```
@@ -190,8 +216,8 @@ tests/test_system.py      — 20 اختبار. tests/test_harness.py — 14 اخ
 ```
 
 ### بناء الحلقة الحية (Paper أولاً — دائماً):
-1. ابنِ `harness` loop: كل ساعة جلب شمعة → FeatureEngine → scaler.transform → آخر 96 (بما فيها 4 أعمدة حالة محفظة!) → DecisionEngine.predict → OrderManager.plan → (paper: سجل فقط) → StateStore.
-2. **تنبيه حرج**: observation = ميزات + 4 أعمدة حالة (position, pnl, drawdown, time) — انسخ معادلات التطبيع حرفياً من `environment.py::_obs()` وإلا فالقرارات لا معنى لها.
+1. ابنِ `harness` loop: كل ساعة جلب شمعة → LivePipeline (ميزات + XGB عالمي + scaler) → آخر نافذة (94 ميزة سوق + 5 أعمدة حالة محفظة!) → DecisionEngine.predict → OrderManager.plan → (paper: سجل فقط) → StateStore.
+2. **تنبيه حرج**: observation = 94 عمود سوق + 5 أعمدة حالة [position, pnl, drawdown, timefrac, frame] — انسخ معادلات التطبيع حرفياً من `environment.py::_obs()` وإلا فالقرارات لا معنى لها.
 3. Paper لأسابيع (4-8) — قارن الأداء الحي بالتاريخي. ثم اعرض على المالك قرار Live الصغير (200-500$) — **قراره هو الفيصل، ليس تقديرك**.
 
 ### ربط منصة جديدة (CEX):
@@ -313,7 +339,7 @@ Live بأصغر حجم ممكن (موافقة المالك الصريحة) → �
 ./trainctl.sh status            # الحالة + GPU + آخر تقدم + آخر checkpoint
 ./trainctl.sh ui                # اللوحة الحية (q خروج)
 ./trainctl.sh log 20            # آخر 20 سطر
-.venv/bin/python -m pytest tests/ -q          # 49 اختبار — يجب كلها خضراء
+.venv/bin/python -m pytest tests/ -q          # شغّلها لترى العدد الحالي — يجب كلها خضراء
 # التقييمات: (المرحلة بعد التدريب — كلها جاهزة — **دائماً بوضع segments**)
 .venv/bin/python -m src.evaluation.evaluate --checkpoint models/stable.pt --split test --mode segments
 .venv/bin/python -m src.evaluation.evaluate --checkpoint models/stable.pt --split unseen_test --mode segments --regimes
@@ -327,7 +353,7 @@ awk -F',' 'NR>1 && $11!="" {print $1, $11}' logs/metrics.csv | tail -20
 ```
 update N/40000 portfolio=X val=Y best=Z stable=W ent=E kl=K 2.5s
 portfolio: متوسط محافظ حلقات التدريب (10K بداية — يتذبذب طبيعياً)
-val: آخر امتحان (كل 25 update) | best: قمة تاريخية (للمقارنة فقط!)
+val: آخر امتحان (كل eval_every update — حالياً 50) | best: قمة تاريخية (للمقارنة فقط!)
 stable: **المقياس الحقيقي** متوسط آخر 10 امتحانات × نقاء — تابعه هو
 ent: حيوية الاستكشاف. صحي: -0.5 إلى -4. ميت: < -8 (راجع جرعة العقوبة)
 kl: استقرار التحديث. |قيمة| < 0.02 غالباً

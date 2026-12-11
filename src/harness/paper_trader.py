@@ -31,6 +31,7 @@ import pandas as pd
 
 from ..dataset import AssetDataset
 from ..model import TradingAgent
+from ..model.ckpt import load_checkpoint
 from ..execution.safety import SafetyLayer
 from .pipeline import LivePipeline
 from .live_env import LiveEnv
@@ -60,13 +61,8 @@ class PaperTrader:
                                   self.cfg["encoder_size"],
                                   self.cfg["hidden_size"],
                                   self.cfg["num_gru_layers"]).to(self.device)
-        ck = torch.load(checkpoint, map_location=self.device,
-                        weights_only=False)
-        state = ck["model"]
-        # torch.compile checkpoints carry an "_orig_mod." prefix — strip it
-        if any(k.startswith("_orig_mod.") for k in state):
-            state = {k[len("_orig_mod."):]: v for k, v in state.items()}
-        self.model.load_state_dict(state)
+        ck = load_checkpoint(self.model, checkpoint, map_location=self.device,
+                             weights_only=False, strict=True)
         self.model.eval()
         _log(f"model loaded: {checkpoint} (update {ck.get('update', '?')})")
 
@@ -128,11 +124,17 @@ class PaperTrader:
     def _resume(self):
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.decisions_count = 0
+        # per-symbol daily-loss reference: {"day": "YYYY-MM-DD" (UTC),
+        #  "day_start_equity": float} — the equity at the day's first
+        # mark-to-market. Persisted so a restart cannot silently reset the
+        # daily-loss clock (contract v2 section 8).
+        self.day_refs = {}
         if not os.path.exists(self.state_path):
             return
         st = json.load(open(self.state_path))
         self.started_at = st.get("started_at", self.started_at)
         self.decisions_count = st.get("decisions_count", 0)
+        self.day_refs = st.get("day_refs") or {}
         # restore accounts (cash/asset/peak/waterfall) into LiveEnvs
         for sym, acc in (st.get("accounts") or {}).items():
             env = self.envs.get(sym)
@@ -171,10 +173,33 @@ class PaperTrader:
               "decisions_count": self.decisions_count,
               "updated_at": datetime.now(timezone.utc).isoformat(),
               "checkpoint": "models/stable.pt",
+              "day_refs": self.day_refs,
               "accounts": accounts}
         tmp = self.state_path + ".tmp"
         json.dump(st, open(tmp, "w"), indent=2)
         os.replace(tmp, self.state_path)
+
+    def _daily_return(self, sym, env):
+        """Daily P&L of this slot vs its UTC-day baseline (contract v2 §8).
+
+        Rollover: the first mark-to-market of a NEW UTC day re-bases the
+        baseline at the CURRENT equity — so a fresh day starts at 0%.
+        Restarts restore the persisted baseline (never reset silently)."""
+        price = float(env._close[env.i])
+        equity = env.account.value(price)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ref = self.day_refs.get(sym)
+        if ref is None or ref.get("day") != today:
+            if ref is not None:
+                _log(f"  {sym}: UTC day rollover {ref['day']} -> {today} "
+                     f"(baseline {equity:.2f})")
+            self.day_refs[sym] = {"day": today, "day_start_equity": equity}
+            return 0.0
+        base = float(ref.get("day_start_equity") or 0.0)
+        if base <= 0:
+            self.day_refs[sym] = {"day": today, "day_start_equity": equity}
+            return 0.0
+        return equity / base - 1.0
 
     def _sig_stop(self, *a):
         _log("stop signal received — will stop after this cycle cleanly")
@@ -201,8 +226,34 @@ class PaperTrader:
         wait = 3600 - secs + 20          # candle close + 20s settle
         return wait
 
+    def _candle_age_seconds(self, sym, row):
+        """Age of the latest closed candle = now - (open_ts + timeframe).
+        CCXT OHLCV timestamps are candle OPEN times: a 1h candle closes at
+        open+1h. Normally the decision runs ~20s after close; if the
+        collector lags, this grows and safety rejects the decision."""
+        tf_hours = self._timeframe_hours()
+        open_ts = pd.Timestamp(row["datetime"])
+        if open_ts.tzinfo is None:
+            open_ts = open_ts.tz_localize("UTC")
+        close_ts = open_ts + pd.to_timedelta(tf_hours, unit='h')
+        now = datetime.now(timezone.utc)
+        return (now - close_ts.to_pydatetime()).total_seconds()
+
+    def _timeframe_hours(self):
+        tf = str(self.cfg.get("timeframe", "1h")).lower()
+        mult = ""
+        unit = tf[-1]
+        if unit in ("m", "h", "d") and tf[:-1].isdigit():
+            mult = tf[:-1]
+        hours = {"m": 1 / 60, "h": 1, "d": 24}.get(unit, 1)
+        try:
+            return float(mult) * hours if mult else hours
+        except ValueError:
+            return 1.0
+
     def _run_cycle(self):
         results = {}
+        cap = self.safety.max_order_fraction
         for sym in self.symbols:
             env = self.envs.get(sym)
             if env is None:
@@ -210,45 +261,69 @@ class PaperTrader:
             new = self._new_candles_for(sym)
             if not len(new):
                 continue  # nothing new for this symbol yet
-            # append ALL new candles through the pipeline, then grow the env
-            # via its OFFICIAL append path (the one pinned by tests against
-            # the training env — never hand-wire env internals here)
-            last_close = None
+            # ---- CATCH-UP (contract v2 section 8): EVERY new closed
+            # candle, chronological: pipeline.append -> env.append ->
+            # model forward to advance the hidden state (NO execution,
+            # NO account mutation). Then ONE decision on the latest candle.
+            n_new = 0
             for _, row in new.iterrows():
-                z, close = self.pipeline.append(sym, row)
-                last_close = float(row.close)
-            env.append(z[-1], last_close)
-            # decide on the LATEST candle
+                z, _close = self.pipeline.append(sym, row)
+                if self.pipeline.last_append_status.get(sym) != "new":
+                    # duplicate / out-of-order: the pipeline ignored the
+                    # row — the env and the hidden state must too
+                    continue
+                env.append(z[-1], float(row.close))
+                n_new += 1
+            if n_new == 0:
+                continue  # nothing actually new: no advance, no execution
+            # the first n_new-1 candles only move the memory forward; the
+            # LAST appended candle carries the one real decision (it is
+            # never processed twice: its pipeline row is consumed above)
+            for _ in range(n_new - 1):
+                env.advance_hidden(self.model, self.device)
+            # ---- ONE decision on the latest candle ----
             target = env.act(self.model, self.device)
-            # safety: order value vs slot value
             price = float(env._close[env.i])
+            value = env.account.value(price)
             cur_pos = env.account.target_position(price)
-            order_frac = abs(target - cur_pos)
-            snap_pre = env.account.snapshot(price)
-            daily_ret = 0.0  # per-slot daily P&L not tracked v1 (paper)
-            # cold-start exemption: building the FIRST position from 100%
-            # cash cannot compound risk (nothing to lose but the entry
-            # itself); the training env was allowed its first trade too.
-            # Once invested, every rebalance obeys the 25% order cap.
-            cold_start = cur_pos < 1e-9
-            ok, why = self.safety.validate(
-                snap_pre["value"],
-                order_frac * snap_pre["value"] if not cold_start else 0.0,
-                daily_ret, price_age_seconds=0)
+            # order cap (NO cold-start bypass): step toward the target by
+            # at most max_order_fraction per cycle so oversized targets
+            # converge over cycles — every order obeys the cap
+            executed_target = cur_pos + float(
+                np.clip(target - cur_pos, -cap, cap))
+            clipped = abs(executed_target - target) > 1e-12
+            order_frac = abs(executed_target - cur_pos)
+            order_value = order_frac * value
+            daily_ret = self._daily_return(sym, env)
+            age = self._candle_age_seconds(sym, new.iloc[-1])
+            ok, why = self.safety.validate(value, order_value,
+                                           daily_ret, price_age_seconds=age)
             if not ok:
                 _log(f"  {sym}: SAFETY BLOCK ({why}) — holding position")
                 results[sym] = {"target": target, "executed": 0.0,
-                                "blocked": why,
+                                "blocked": why, "clipped": clipped,
+                                "executed_target": executed_target,
+                                "price_age_seconds": age,
+                                "daily_ret": daily_ret,
                                 "candle_time": str(new.datetime.iloc[-1]),
-                                **snap_pre}
+                                **env.account.snapshot(price)}
                 continue
-            executed = env.execute(target)
+            if clipped:
+                _log(f"  {sym}: order cap clipped {target:.3f} -> "
+                     f"{executed_target:.3f} (cap {cap:.2f})")
+            executed = env.execute(executed_target)
             snap = env.snapshot()
             snap["candle_time"] = str(new.datetime.iloc[-1])
-            results[sym] = {"target": target, "executed": executed,
-                            **snap}
-            _log(f"  {sym}: target={target:.3f} pos={snap['position']:.3f} "
-                 f"value={snap['value']:.2f} pnl={snap['pnl_pct']:+.2f}%")
+            snap["clipped"] = clipped
+            snap["daily_ret"] = daily_ret
+            results[sym] = {"target": target,
+                            "executed_target": executed_target,
+                            "executed": executed, **snap}
+            _log(f"  {sym}: target={target:.3f} "
+                 f"exec_target={executed_target:.3f} "
+                 f"pos={snap['position']:.3f} "
+                 f"value={snap['value']:.2f} pnl={snap['pnl_pct']:+.2f}% "
+                 f"daily={daily_ret * 100:+.2f}% age={age:.0f}s")
         if results:
             self.decisions_count += 1
             ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

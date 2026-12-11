@@ -32,11 +32,11 @@ These are the owner's explicit conditions across entire sessions. Violating any 
 | Component | Status |
 |---|---|
 | Data | 20 coins 1h from 2020 (17 train + 3 unseen) in `data/` — ICP starts 2022-01-11 (first 8 months dropped by owner's request) |
-| Features | 92 features/candle (`src/features/engine.py`) — future-leak free (prefix-invariance tested) |
-| Model | window-GRU encoder + 2-layer decision GRU + Beta policy & value heads — 301,635 params — `src/model/agent.py` |
+| Features | 94 market features/candle when xgb is enabled = 92 base (`src/features/engine.py`) + 2 XGBoost features (`xgb_dir_24`, `xgb_vol_24`) — full observation = 99 columns (94 market + 5 portfolio-state) — future-leak free (prefix-invariance tested) |
+| Model | MLP encoder (256) + dynamic timeframe gating + cross-frame attention + decision GRU (hidden 256 × 3 layers) + the Reviewer (GRU + single-head causal attention, zero-init residual) + Beta policy & value heads — `src/model/agent.py` (count params from the code directly — never trust an old number) |
 | Training | **Paused at update 25,852 / 40,000** (hit 12h session budget, clean stop by design). `best=64.66%` (old early peak), `stable≈0.5-2%` (the real metric) |
 | Doctrine | Fully planted (commit e26c993): free breathing 1.2%, quadratic bleed 0.35, purity 0.25, peak ambition, RPE ecstasy, hindsight-clean surgical timing, crash survival, activation bonus, **no early-stop** |
-| Tests | **20 passing** — `.venv/bin/python -m pytest tests/ -q` — must stay green always |
+| Tests | **74+ passing** (the number moves with every wave — run `.venv/bin/python -m pytest tests/ -q` for the current count) — must stay green always |
 | Control | `./trainctl.sh {start|resume|stop|status|watch|ui|log|kill|help}` + curses dashboard `tui.py` |
 | Not built yet | Live harness loop (controller.py skeleton), executive OrderManager (skeleton), CCXT live adapter (intentionally locked), any DEX adapter, paper trading loop |
 
@@ -65,21 +65,40 @@ config/default.json       — all settings (all doctrine params live here:
                             bleed_start/max/penalty, purity_coef, ecstasy_cap,
                             timing_horizon, survival_bonus, peak_ambition_coef,
                             crisis_bias, entropy_coef=0.02, num_envs=32,
-                            updates=40000, time_budget_hours=8)
+                            updates=40000, time_budget_hours=8
+                            + wave 2.5: obs_noise=0.05, obs_dropout=0.1,
+                            weight_decay=1e-4, adapt_reset_on_resume=true
+                            + XGBoost keys (contract docs/CONTRACT_v2.md §9):
+                            xgb_enabled/horizon(24)/n_estimators(300)/
+                            max_depth(4)/learning_rate(0.05)/n_jobs(4)/
+                            random_seed(42)/fold_hours(720)/min_history(2000)/
+                            max_train_rows(150000))
 src/data.py               — OHLCV download from Binance spot via CCXT
                             (cmd: python -m src.data download ...)
                             Historical note: load_markets works ONLY with
                             options.fetchMarkets=['spot'] (avoids fapi/dapi failures).
-src/dataset.py            — manifests + scaler (train only) + chronological
-                            70/15/15 split per coin + sample() with window guard
+src/dataset.py            — two-stage build (contract docs/CONTRACT_v2.md §4):
+                            stage A training assets (causal features →
+                            chronological 70/15/15 split → purged walk-forward
+                            OOF xgb preds → single global artifact → scaler fit
+                            on train rows >= xgb_valid_idx only), stage B unseen
+                            (same features + SAME frozen global artifact +
+                            same scaler). Emits manifests + xgb_valid_idx +
+                            data/processed/feature_schema.json.
+                            --unseen-symbols semantics unchanged (ADA/DOT/LTC
+                            never enter training). sample() with window guard
                             + crisis_bias (samples from dynamically-detected
                             >=25% drawdown regions of each close series).
                             Build cmd: python -m src.dataset --raw-dir ... --processed-dir ... --unseen-symbols ADA/USDT DOT/USDT LTC/USDT
-src/features/engine.py    — the 92 features. Absolute ban: any look-ahead
+src/features/engine.py    — the 92 base features. Absolute ban: any look-ahead
                             (rolling center=True is forbidden — was removed once).
                             Tested by prefix-invariance — keep that test green.
-src/model/agent.py        — TradingAgent: window-GRU encoder, then decision GRU.
-                            Critical invariant: forward([B,1,W,F]) ==
+                            (xgb_dir_24/xgb_vol_24 are added on top by the
+                            GLOBAL XGBoost ensemble — see CONTRACT_v2.md §1.)
+src/model/agent.py        — TradingAgent: MLP encoder (256) + dynamic timeframe
+                            gating + cross-frame attention + decision GRU
+                            (hidden 256 × 3 layers) + the Reviewer (zero-init
+                            residual). Critical invariant: forward([B,1,W,F]) ==
                             forward_sequence([B,T,W,F]) step by step (tested —
                             this was the worst bug in project history: the GRU
                             ran across the env axis instead of time).
@@ -90,10 +109,10 @@ src/training/environment.py — env + full doctrine (read the docstring:
 src/training/ppo.py       — PPO with correct env-major axis [N,T,...],
                             KL-guard (max_kl=0.02), advantage normalization.
 src/trainer.py            — session engine: Trainer class + resume + time
-                            budget + validation every 25 updates (eval_every)
-                            + best.pt (peak) + stable.pt (mean of last 10 evals
-                            × purity — **this is the production file**) +
-                            metrics.csv + NO EARLY STOP (sacred rule #6).
+                            budget + validation every eval_every update
+                            (currently 50) + best.pt (peak) + stable.pt (mean of
+                            last 10 evals × purity — **this is the production
+                            file**) + metrics.csv + NO EARLY STOP (sacred rule #6).
 src/train.py              — thin CLI wrapper over trainer.py.
 src/evaluation/evaluate.py — run() sequential, run_batch() parallel, classify_regime
                             + run_regime (up/down/sideways classified evals —
@@ -120,11 +139,48 @@ src/harness/              — state.py (JSON StateStore), decision.py
                             (DecisionEngine: predict(window, hidden) — ready
                             to use), controller.py (skeleton — build the live
                             loop here), lifecycle.py (phase constants).
+                            pipeline.py (incremental LivePipeline: raw → 99
+                            obs cols matching the training diet bit-for-bit —
+                            94 market + 5 state. Idempotent append: duplicate
+                            timestamp = no-op, out-of-order = rejected —
+                            contract docs/CONTRACT_v2.md §7. XGBoost features
+                            come from the single global artifact
+                            data/processed/xgb_global.joblib — no per-asset
+                            models. Missing/incompatible artifact = HARD
+                            ERROR (FeatureSchemaError) — never a zeros
+                            fallback).
+                            live_env.py (LiveEnv+LiveAccount: live wrapper
+                            over SpotTradingEnv with identical _obs()/step()
+                            math — including float32 target quantization.
+                            Golden test: test_live_obs_matches_training_env_bit_for_bit).
+                            paper_trader.py (hourly paper loop: candle →
+                            features → decision → safety → paper execution →
+                            persist. Bit-exact resume from
+                            logs/paper/state.json — including the waterfall.
+                            Catch-up processes EVERY missed candle in
+                            chronological order (hidden-state advance only,
+                            no execution, no account mutation), then ONE
+                            decision on the latest candle — contract
+                            CONTRACT_v2.md §8. Real daily-loss protection
+                            (UTC day reference, persisted in state.json,
+                            restored on restart). Stale-candle rejection
+                            (age = now − (candle_open_ts + timeframe)).
+                            Order cap applies to the FIRST order too — no
+                            cold-start bypass: oversized targets converge
+                            over cycles (step clipped to max_order_fraction)
+                            without ever placing an over-cap order).
+                            collector.py (continuous data collector: flock +
+                            gap healing + closed candles only — runs even
+                            while trading is stopped, an eye that never
+                            sleeps).
 src/mcp/server.py         — MCP tools: get_status, pause_trading, emergency_stop.
 src/live.py               — intentional placeholder. Live loop builds on harness.
 trainctl.sh               — all training control from terminal (read help).
 tui.py                    — curses dashboard (q quit, p pause display only).
-tests/test_system.py      — 20 tests. Rule: any change without a new covering
+tests/                    — (agents A/B/C/D add new test files per unit — run
+                            pytest to see current files and count). Most critical:
+                            live obs matches the training env bit-for-bit.
+                            Rule: any change without a new covering
                             test = forbidden. Any red test = stop and fix now.
 ```
 
@@ -144,9 +200,9 @@ Watch `stable` (not `best`): consistently climbing above 8-15% = real progress. 
    - `obs_dropout` (default 0.1): random zeroing of a fraction of FEATURE cells (dropout in observation space), training envs only, default 0.0. **Measured lesson, not assumption**: we first tried NETWORK dropout (GRU inter-layer + decision-stream head, 0.15) and discovered it BREAKS PPO's KL guard — two dropout masks over the SAME weights yield KL≈1.7 vs the 0.02 cap, so every minibatch stopped early (ent=0.0, n_updates=0 — a frozen "training" worse than none). Regularization must live in OBSERVATION space, where it bakes into the stored obs tensor and the guard sees identical inputs for old/new logprobs, measuring only true drift (after the fix: same-weights KL == 0.0 exactly).
    - `weight_decay` (default 1e-4): Adam L2. **Gotcha wired**: `Adam.load_state_dict` restores the SAVED param_groups (old checkpoints hold 0.0) — the trainer re-asserts the configured value right after resume.
    - `adapt_reset_on_resume` (default true, ONE-time): resets the adaptive LR/entropy state to fresh 1.0/1.0 on resume — the old state was stuck at floor-×1/16 + cap-×4 from the memorization era and would starve the fresh regularized training; learned WEIGHTS are untouched (`stable`/`best` preserved).
-   All keys default to 0.0 in the constructors so old checkpoints load unchanged (verified: 0 extra/missing state_dict keys; the model has NO stochastic layers — test `test_model_has_no_stochastic_layers_keeps_ppo_kl_guard_sane` forbids dropout from returning to the network). New unit tests: 41 total green.
+   All keys default to 0.0 in the constructors so old checkpoints load unchanged (verified: 0 extra/missing state_dict keys; the model has NO stochastic layers — test `test_model_has_no_stochastic_layers_keeps_ppo_kl_guard_sane` forbids dropout from returning to the network). Run `pytest tests/ -q` for the current green count.
    **Immediate-recovery proof**: after the fix `kl` returned from 1.7 to 0.017–0.020 (inside the trust region) and `ent` from 0 to -0.7..-0.9; proper learning resumed from checkpoint 26547.
-4. **If still stagnant** (owner's decision only): architecture upgrade (hidden 128→256) with distillation — the old model teaches the new one (teacher logits) before replacement. **Owner's decision required first — not yours.**
+4. **If still stagnant** (owner's decision only): deeper architecture upgrade (beyond the current 256×3) with distillation — the old model teaches the new one (teacher logits) before replacement. **Owner's decision required first — not yours.**
 
 ### Then — the gates (mandatory order):
 ```
@@ -160,8 +216,8 @@ Watch `stable` (not `best`): consistently climbing above 8-15% = real progress. 
 ```
 
 ### Building the live loop (Paper first — always):
-1. Build the harness loop: hourly candle fetch → FeatureEngine → scaler.transform → last 96 rows (including the 4 portfolio-state columns!) → DecisionEngine.predict → OrderManager.plan → (paper: log only) → StateStore.
-2. **Critical warning**: observation = features + 4 state columns (position, pnl, drawdown, time) — copy normalization formulas LITERALLY from `environment.py::_obs()` or decisions are meaningless.
+1. Build the harness loop: hourly candle fetch → LivePipeline (features + global XGB + scaler) → last window (94 market features + 5 portfolio-state columns!) → DecisionEngine.predict → OrderManager.plan → (paper: log only) → StateStore.
+2. **Critical warning**: observation = 94 market columns + 5 state columns [position, pnl, drawdown, timefrac, frame] — copy normalization formulas LITERALLY from `environment.py::_obs()` or decisions are meaningless.
 3. Paper for weeks (4-8) — compare live performance to historical. Then present the small-Live decision (200-500 USD) to the owner — **his call is final, not your judgment.**
 
 ### Every new change:
@@ -240,7 +296,7 @@ There is NO CCXT for ICP DEXs — each adapter is built manually. General DEX ad
    - Does the venue have documented APIs (REST/canister calls)? No API = no integration, period.
    - Are the smart contracts audited and open?
    - Is liquidity mature enough that slippage for your order size is acceptable?
-   - If any check fails: do not integrate, whatever the owner's eagerness — report the findings instead. (The owner awaits an unverified platform called "MultiDex" on ICP — do NOT build on it before it exists and passes these checks.)
+   - If any check fails: do not integrate, whatever the owner's eagerness — report the findings instead. (Update 2026-09-10: "MultiDex" on ICP is CONFIRMED — official from DFINITY, open source `github.com/dfinity/public-multidex`; see AGENTS.md §9 for the full profile — but its liquidity is still thin and real production there awaits an external security audit. Play mode only until then.)
 2. **Data adapter first (training enrichment)** — lower risk, high value:
    - Fetch OHLCV/trades from the DEX API → write to `data/raw/` in the same CSV format → rebuild dataset with the coin added (or as new unseen assets for generalization testing).
    - DEX data quirks: gappy candles (thin liquidity hours), wilder spikes, shorter history (2-4 years vs 6+). Handle: drop ultra-thin candles, mark regime, or use trade-aggregation instead of raw candles if provided.
@@ -284,7 +340,7 @@ There is NO CCXT for ICP DEXs — each adapter is built manually. General DEX ad
 ./trainctl.sh status            # state + GPU + last progress + last checkpoint
 ./trainctl.sh ui                # live dashboard (q to quit)
 ./trainctl.sh log 20            # last 20 lines
-.venv/bin/python -m pytest tests/ -q          # 49 tests — all must be green
+.venv/bin/python -m pytest tests/ -q          # run for the current count — all must be green
 # Evaluations (post-training phase — ALL in segments mode):
 .venv/bin/python -m src.evaluation.evaluate --checkpoint models/stable.pt --split test --mode segments
 .venv/bin/python -m src.evaluation.evaluate --checkpoint models/stable.pt --split unseen_test --mode segments --regimes
@@ -298,7 +354,7 @@ awk -F',' 'NR>1 && $11!="" {print $1, $11}' logs/metrics.csv | tail -20
 ```
 update N/40000 portfolio=X val=Y best=Z stable=W ent=E kl=K 2.5s
 portfolio: mean of training-episode portfolios (starts 10K — natural wobble)
-val: latest exam (every 25 updates) | best: all-time peak (comparison only!)
+val: latest exam (every eval_every updates — currently 50) | best: all-time peak (comparison only!)
 stable: **THE real metric** — mean of last 10 exams × purity — watch this one
 ent: exploration vitality. Healthy: -0.5 to -4. Dead: < -8 (check penalty dose)
 kl: update stability. |value| < 0.02 typically

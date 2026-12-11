@@ -26,8 +26,10 @@ def _make_raw(n=3000, seed=0):
 
 
 def _scaled_fixture(tmp_path, n=3000, seed=0, with_xgb=False):
-    """Build a tiny processed dir + return raw df. with_xgb=True builds
-    95-col features (engine 92 + 3 xgb) to mirror the real dataset."""
+    """Build a tiny processed dir + return raw df. with_xgb=True builds the
+    schema-v2 diet (engine 92 + xgb_dir_24/xgb_vol_24 = 94 market features)
+    with a GLOBAL xgb artifact + feature_schema.json, mirroring the real
+    dataset build (contract v2)."""
     from sklearn.preprocessing import StandardScaler
     import joblib
     raw = _make_raw(n, seed)
@@ -36,13 +38,38 @@ def _scaled_fixture(tmp_path, n=3000, seed=0, with_xgb=False):
     os.makedirs(tmp_path / "processed", exist_ok=True)
     os.makedirs(tmp_path / "models", exist_ok=True)
     if with_xgb:
-        from src.features.xgb_ensemble import fit_ensemble, transform_ensemble
+        from src.features.xgb_ensemble import (fit_global_walkforward,
+                                               save_global_artifact)
         tr = int(n * 0.7)
-        dm, vm, names = fit_ensemble(feats.iloc[:tr], raw.close.iloc[:tr])
-        feats = pd.concat([feats, transform_ensemble(feats, raw.close, dm, vm, names)], axis=1)
-        # save artifacts where the pipeline looks for them
-        joblib.dump((dm, vm, names),
-                    tmp_path / "models" / "xgb_BTC_USDT.joblib")
+        cfg = {"xgb_random_seed": 42, "xgb_n_estimators": 30,
+               "xgb_max_depth": 3, "xgb_learning_rate": 0.1, "xgb_n_jobs": 2,
+               "xgb_horizon": 24, "xgb_fold_hours": 180,
+               "xgb_min_history": 150, "xgb_max_train_rows": 100000}
+        oof, models, meta = fit_global_walkforward(
+            [{"symbol": "BTC/USDT", "features": feats, "close": raw.close,
+              "datetime": raw.datetime, "train_end_idx": tr}],
+            cfg, horizon=24)
+        # final-artifact predictions for ALL rows (valid post-train: causal)
+        from src.features.xgb_ensemble import predict_with_artifact
+        sig = predict_with_artifact(models, feats)
+        feats = pd.concat([feats, sig], axis=1)
+        # meta keeps its OWN feature_names (= the 2 xgb output features);
+        # save as produced — load_global_artifact validates against them
+        save_global_artifact(str(tmp_path / "models" / "xgb_global.joblib"),
+                             models, meta)
+        names = list(feats.columns)
+        schema = {"schema_version": 2, "feature_names": names,
+                  "market_feature_count": len(names),
+                  "portfolio_state_count": 5,
+                  "state_dim": len(names) + 5,
+                  "xgb": {"features": ["xgb_dir_24", "xgb_vol_24"],
+                          "horizon": 24, "fold_hours": 180,
+                          "artifact": "xgb_global.joblib",
+                          "artifact_id": "test"},
+                  "scaler": {"n_features": len(names)},
+                  "assets": [], "created_utc": "test",
+                  "package_versions": {}}
+        json.dump(schema, open(tmp_path / "processed" / "feature_schema.json", "w"))
     scaler = StandardScaler().fit(feats.values[:int(n * .7)])
     joblib.dump(scaler, tmp_path / "processed" / "scaler.joblib")
     meta = {"feature_count": feats.shape[1]}
@@ -105,42 +132,39 @@ def test_live_env_grows_and_stays_equivalent(tmp_path):
 def test_live_pipeline_appends_training_identical_rows(tmp_path):
     """LivePipeline must produce the same scaled rows a full dataset
     rebuild would: warm_start(history) + append(new candle) == transform
-    of the full grown history (95 features, same order)."""
+    of the full grown history (94 market features, same order)."""
     from src.harness.pipeline import LivePipeline
     raw, feats, scaler, tmp = _scaled_fixture(tmp_path, with_xgb=True)
     pipe = LivePipeline(str(tmp / "processed"), xgb_dir=str(tmp / "models"),
                         config_path=str(tmp / "cfg.json"))
-    grown = pd.concat([raw, _make_raw(1, seed=5)], ignore_index=True)
+    grown = pd.concat([raw, _make_raw(1, seed=5).assign(
+        datetime=[raw.datetime.iloc[-1] + pd.Timedelta(hours=1)])],
+        ignore_index=True)
     pipe.warm_start("BTC/USDT", grown.iloc[:-1])
     z, close = pipe.append("BTC/USDT", grown.iloc[-1])
     # ground truth: pipeline's own column math vs the fixture's xgb math
     # must agree row-for-row on the history AND include the new row
     assert z.shape == (len(grown), feats.shape[1])
-    assert z.shape[1] == 95
-    # deterministic: re-transform must give identical values
-    z2, _ = pipe.append("BTC/USDT", grown.iloc[-1])  # dup row -> dedup? no:
-    # pipeline appends raw rows; same candle twice would double-append.
-    # (collector dedups on write, so this never happens live)
-    assert z2.shape[0] == len(grown) + 1
+    assert z.shape[1] == 94  # schema v2: 92 base + 2 xgb (edge abolished)
+    # IDEMPOTENCY (contract v2 §7): the SAME candle twice is a no-op —
+    # no double append, no double row, status "duplicate"
+    z2, _ = pipe.append("BTC/USDT", grown.iloc[-1])
+    assert z2.shape[0] == len(grown)
+    assert pipe.last_append_status["BTC/USDT"] == "duplicate"
 
 
-def test_live_pipeline_missing_xgb_degrades_to_zero(tmp_path):
-    """Owner requirement: missing indicators must NEVER crash the harness.
-    With no xgb artifacts anywhere, the 3 signal columns come out as zeros
-    and the total column count still matches the scaler's expectation."""
+def test_live_pipeline_missing_xgb_raises_hard_error(tmp_path):
+    """Contract v2 §3: a missing xgb artifact with a v2 schema is a HARD
+    ERROR (FeatureSchemaError) — the silent zeros fallback is ABOLISHED
+    (the checkpoint expects learned xgb features; zeros would feed it
+    garbage). Fail fast at construction, not at first append."""
     from src.harness.pipeline import LivePipeline
-    # fixture WITH xgb scaler (95 cols) but artifacts deleted -> zeros
+    from src.features.xgb_ensemble import FeatureSchemaError
     raw, feats, scaler, tmp = _scaled_fixture(tmp_path, with_xgb=True)
-    os.remove(tmp / "models" / "xgb_BTC_USDT.joblib")
-    pipe = LivePipeline(str(tmp / "processed"), xgb_dir=str(tmp / "models"),
-                        config_path=str(tmp / "cfg.json"))
-    pipe.warm_start("BTC/USDT", raw)
-    z, close = pipe.append("BTC/USDT", raw.iloc[-1])
-    assert z.shape[0] == len(raw) + 1 and z.shape[1] == 95
-    # xgb columns degrade to a CONSTANT column (raw zeros passed through
-    # the scaler's fixed mean/std — a uniform 'no data' signature that is
-    # consistent with what the model saw when xgb was absent in training)
-    assert np.allclose(z[:, -3:], z[0, -3:])
+    os.remove(tmp / "models" / "xgb_global.joblib")
+    with pytest.raises(FeatureSchemaError):
+        LivePipeline(str(tmp / "processed"), xgb_dir=str(tmp / "models"),
+                     config_path=str(tmp / "cfg.json"))
 
 
 def test_live_account_execution_matches_env_step():

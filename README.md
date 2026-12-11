@@ -18,8 +18,8 @@ Model → Harness → Safety → Execution → Exchange
 
 | الطبقة | المجلد | الوظيفة |
 |---|---|---|
-| Model | `src/model/` | شبكة GRU + Beta policy: تقرأ نافذة 96 شمعة وتقرر التخصيص |
-| Features | `src/features/` | 92 ميزة لكل شمعة (Elliott/Wyckoff/Gann/MTF/cycles كإشارات وليس قواعد) |
+| Model | `src/model/` | encoder MLP (256) + بوابة أطر + GRU قرار (256 × 3 طبقات) + المراجِع Reviewer + رأسا Beta/Value: يقرأ نافذة من config (حالياً 160 شمعة) ويقرر التخصيص |
+| Features | `src/features/` | 94 ميزة سوق لكل شمعة عندما يكون xgb مفعّلاً (92 أساسية + ميزتا XGBoost عالميتان) (Elliott/Wyckoff/Gann/MTF/cycles كإشارات وليس قواعد) |
 | Training | `src/training/` | بيئة التداول + PPO مع رسوم وانزلاق محسوب |
 | Dataset | `src/dataset.py` | تقسيم زمني 70/15/15 لكل عملة + scaler على train فقط |
 | Evaluation | `src/evaluation/` | تقييم على validation/test/unseen + مقارنة buy&hold |
@@ -33,7 +33,7 @@ Model → Harness → Safety → Execution → Exchange
 - **نموذج واحد عام**: كل العملات مصادر تدريب (episodes) — وليست محفظة يتداولها معاً
 - **Spot فقط**: لا futures، لا margin، لا leverage، لا short
 - **الهدف = قيمة المحفظة**: المكافأة هي log التغير في القيمة بعد الرسوم والانزلاق
-- **حالة المحفظة في الملاحظة**: النموذج يرى (position, pnl, drawdown, time) فيتعلم إدارة المخاطر
+- **حالة المحفظة في الملاحظة**: النموذج يرى 5 أعمدة حالة [position, pnl, drawdown, timefrac, frame] فيتعلم إدارة المخاطر — والملاحظة الكاملة 99 عموداً (94 سوق + 5 حالة)
 - **Deadband**: صفقات أقل من 2% من المحفظة تُتجاهل — يمنع أكل الرسوم
 - **عملات unseen**: ADA/DOT/LTC محجوزة كلياً لاختبار قدرة النموذج على التعميم
 
@@ -45,7 +45,7 @@ Model → Harness → Safety → Execution → Exchange
 
 | مجموعة | العملات | ملاحظات |
 |---|---|---|
-| Majors | BTC, ETH, BNB, XRP, DOGE, LTC | تاريخ كامل من 2020 |
+| Majors | BTC, ETH, BNB, XRP, DOGE | تاريخ كامل من 2020 |
 | L1s | SOL, AVAX, ATOM, NEAR, ALGO | من 2020-2021 |
 | Infra | LINK, INJ, APT, ARB, OP, SUI, ICP | ICP بدأ من 2022-01 (حذفنا أول 8 أشهر) |
 | **Unseen** | **ADA, DOT, LTC** | لا يراها النموذج أبداً — لاختبار التعميم |
@@ -60,6 +60,11 @@ Model → Harness → Safety → Execution → Exchange
 .venv/bin/python -m src.data download --symbols NEW/USDT --timeframe 1h --since 2020-01-01
 .venv/bin/python -m src.dataset --raw-dir data/raw --processed-dir data/processed --unseen-symbols ADA/USDT DOT/USDT LTC/USDT
 ```
+
+البناء على مرحلتين (عقد docs/CONTRACT_v2.md §4): أولاً أصول التدريب (مع OOF
+بـ walk-forward مع purge من نموذج XGBoost عالمي واحد + scaler على صفوف train
+الصالحة فقط) ثم أصول unseen بنفس المخطط المجمد. يولّد `feature_schema.json`
+وأعمدة `xgb_valid_idx` في الـ manifests — راجع الكود الحالي عند الاستخدام.
 
 ---
 
@@ -91,14 +96,14 @@ Model → Harness → Safety → Execution → Exchange
 ### كيف تبدو جلسة التدريب | Session Anatomy
 
 ```
-update 350/10000 portfolio=11234 val=8.41 best=9.12% ent=-0.089 kl=0.0041 3.1s
+update 350/40000 portfolio=11234 val=8.41 best=9.12% ent=-0.089 kl=0.0041 3.1s
 ```
 
 | الحقل | المعنى | الصحي |
 |---|---|---|
 | `update` | رقم خطوة التدريب | يتقدم |
 | `portfolio` | متوسط قيمة المحفظة في حلقات التدريب (10K بداية) | يصعد مع الوقت |
-| `val` | متوسط العائد % على بيانات validation (كل 25 update) | يصعد ويتجاوز buy-hold |
+| `val` | متوسط العائد % على بيانات validation (كل `eval_every` update — حالياً 50) | يصعد ويتجاوز buy-hold |
 | `best` | أفضل val مسجل (يُحفظ له best.pt) | يصعد باستمرار |
 | `ent` | entropy — كم يستكشف النموذج | لا ينهار نحو أقصى السالب |
 | `kl` | انحراف التحديث عن السلوك القديم | تحت 0.02 غالباً |
@@ -106,11 +111,12 @@ update 350/10000 portfolio=11234 val=8.41 best=9.12% ent=-0.089 kl=0.0041 3.1s
 
 ### كيف تعرف أن التدريب انتهى | How to Know It's Done
 
-التدريب يتوقف تلقائياً في واحدة من ثلاث حالات:
+التدريب يتوقف تلقائياً في واحدة من حالتين:
 
 1. **انتهاء الوقت**: `time budget of Xh reached at update N` — وصل المحدد بـ `start 6` أو config
-2. **Early stopping**: `early stop: no val improvement in N updates` — validation لم يتحسن 400 update متتالية (معناه النموذج وصل لذروته — لا داعي لمزيد)
-3. **اكتمال الهدف**: `update 10000/10000` — استنفد عدد الخطوات الأقصى
+2. **اكتمال الهدف**: `update N/40000` — استنفد عدد الخطوات الأقصى
+
+**لا early-stopping في النظام** (قاعدة مقدسة 6): النظام لا يقرر أبداً أنه لا يمكنه التحسن — `patience_updates` و`early_stop_*` في config تخدم محرك adapt (خفض LR / رفع entropy) فقط، لا إيقاف التدريب.
 
 **للتأكد من التوقف**: `./trainctl.sh status` تظهر `NOT RUNNING` + آخر checkpoint.
 
@@ -179,8 +185,10 @@ done
 | `optimizer` | حالة الـ optimizer (للاستئناف) |
 | `update`, `best_val` | تقدم التدريب |
 | `config` | كل الإعدادات المستخدمة |
-| `feature_count` | عدد الميزات (92) — مهم للأحمال الخارجية |
-| `state_dim` | أبعاد المدخل الكاملة (92+4=96) |
+| `feature_schema_version`, `feature_names` | إصدار مخطط الميزات (2) وأسماؤها الـ 94 بالترتيب |
+| `market_feature_count` / `portfolio_state_count` | 94 سوق / 5 حالة |
+| `state_dim` | أبعاد المدخل الكاملة (94+5=99) |
+| `xgb_artifact_id` | بصمة artifact XGBoost العالمي المستخدم |
 
 ### أقل مثال تحميل | Minimal Loading Example
 
@@ -193,24 +201,15 @@ cfg = ck["config"]
 model = TradingAgent(ck["state_dim"], cfg["encoder_size"], cfg["hidden_size"], cfg["num_gru_layers"])
 model.load_state_dict(ck["model"]); model.eval()
 
-# window: آخر 96 شمعة بصيغة [96, 96] (92 ميزة + 4 حالة محفظة)
+# window: آخر W شمعة (window من config — حالياً 160) بصيغة [W, 99]
+# (94 ميزة سوق + 5 أعمدة حالة محفظة — الأعمدة الخمسة الأخيرة دائماً)
 # hidden: يمرر بين النداءات المتتالية للذاكرة
 from src.harness.decision import DecisionEngine
 engine = DecisionEngine(model, torch.device("cpu"))
 result, hidden = engine.predict(window)   # → {"target_position": 0.0..1.0, "value": ...}
 ```
 
-**تحذير**: الميزات يجب أن تُحسب بنفس `FeatureEngine` ثم تُطبَّع بنفس `scaler.joblib` من `data/processed/` — وإلا فالمدخلات غير صالحة:
-
-```python
-import joblib, pandas as pd
-from src.features import FeatureEngine
-
-scaler = joblib.load("data/processed/scaler.joblib")
-feats = FeatureEngine().transform(latest_200_candles_df)      # احسب الميزات
-z = scaler.transform(feats.values)                            # طبّع
-window = z[-96:].astype("float32")                            # آخر 96 شمعة
-```
+**تحذير**: الميزات يجب أن تُحسب بنفس `FeatureEngine` (الأساس الـ 92) ثم تُستكمل بميزتَي XGBoost من الـ artifact العالمي `data/processed/xgb_global.joblib` (عبر `src/harness/pipeline.py` أو مسار الـ dataset) ثم تُطبَّع بنفس `scaler.joblib` من `data/processed/` — وإلا فالمدخلات غير صالحة. غياب الـ artifact العالمي = خطأ قاطع (`FeatureSchemaError`)، لا أصفار. الواجهة الدقيقة لـ `LivePipeline` (`warm_start(symbol, raw_df)` + `append(symbol, raw_row)` التزايدية) موثقة في `docs/CONTRACT_v2.md` §7 — **راجع الكود الحالي وقت الاستخدام، فهو يُبنى الآن ولا تنقل الواجهة حرفياً من هنا**.
 
 ### مسار الإنتاج الكامل | Production Path
 
@@ -310,21 +309,22 @@ grep -v ',,' logs/metrics.csv | column -t -s,
 | `num_envs` | 32 | عدد البيئات المتوازية (قيس على جهازك: 32 = أفضل إنتاجية/8GB VRAM) |
 | `rollout_steps` | 512 | طول الحلقة قبل كل تحديث PPO |
 | `episode_steps` | 512 | طول حلقة التداول بالشموع |
-| `updates` | 10000 | حد أقصى لعدد التحديثات (كافٍ لـ12h+) |
+| `updates` | 40000 | حد أقصى لعدد التحديثات (كافٍ لـ12h+) |
 | `time_budget_hours` | 8.0 | ساعات الجلسة الافتراضية |
-| `eval_every` | 25 | كل كم update يعمل validation |
-| `patience_updates` | 400 | early stopping إذا لم يتحسن |
+| `eval_every` | 50 | كل كم update يعمل validation |
+| `patience_updates` | 400 | إعدادات adapt (لا early-stop في النظام — قاعدة مقدسة 6) |
 | `max_kl` | 0.02 | حارس انفجار التحديث |
 | `fee` / `slippage` | 0.001 / 0.0005 | رسوم وانزلاق محسوبان في البيئة والتقييم |
-| `window` | 96 | كم شمعة يرى النموذج (96 = 4 أيام) |
-| `minibatch_size` | 4 | حجم minibatch بيئات (GRU يرى التسلسل كاملاً) |
+| `window` | 160 | كم شمعة يرى النموذج |
+| `minibatch_size` | 12 | حجم minibatch بيئات (GRU يرى التسلسل كاملاً) |
+| `xgb_*` | 10 مفاتيح | إعدادات XGBoost العالمي (انظر CONTRACT_v2.md §9: horizon=24، n_estimators=300، fold_hours=720 ...) |
 
 ---
 
 ## 10. الاختبارات | Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # كل الاختبارات (9)
+.venv/bin/python -m pytest tests/ -q     # شغّلها لترى العدد الحالي — يجب كلها خضراء
 .venv/bin/python tests/test_system.py    # أو مباشرة
 ```
 

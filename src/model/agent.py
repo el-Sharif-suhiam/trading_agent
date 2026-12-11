@@ -92,8 +92,19 @@ class TradingAgent(nn.Module):
     among portfolio state; it learns where to look.
     """
     def __init__(self, input_size, encoder_size=256, hidden_size=256, num_gru_layers=3,
-                 review_size=256):
+                 review_size=None):
         super().__init__()
+        # The stacked hidden state (main GRU | reviewer GRU) requires the
+        # reviewer's recurrent width to equal hidden_size — torch.cat along
+        # dim 0 forces it. Coerce (with a note) instead of failing late with
+        # a cryptic tensor-size error at the first forward.
+        if review_size is None:
+            review_size = hidden_size
+        elif review_size != hidden_size:
+            print(f"[TradingAgent] review_size={review_size} != hidden_size="
+                  f"{hidden_size} — coerced to hidden_size (stacked-state "
+                  "contract)")
+            review_size = hidden_size
         self.encoder = nn.Sequential(
             nn.Linear(input_size, encoder_size), nn.LayerNorm(encoder_size), nn.Tanh(),
             nn.Linear(encoder_size, encoder_size), nn.Tanh())
