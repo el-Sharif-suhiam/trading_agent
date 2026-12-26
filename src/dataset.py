@@ -425,6 +425,7 @@ if __name__ == "__main__":
     b.add_argument("--processed-dir", default="data/processed")
     b.add_argument("--unseen-symbols", nargs="*", default=[])
     b.add_argument("--config", default="config/default.json")
-    a = b.parse_args()
-    build(a.raw_dir, a.processed_dir, unseen_symbols=a.unseen_symbols,
-          config_path=a.config)
+    a = p.parse_args()
+    if a.cmd == "build":
+        build(a.raw_dir, a.processed_dir, unseen_symbols=a.unseen_symbols,
+              config_path=a.config)

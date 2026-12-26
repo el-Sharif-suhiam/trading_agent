@@ -22,6 +22,7 @@ htmlcov/
 data/raw/
 data/processed/*.csv
 data/processed/*.joblib
+data/processed_v2/
 # meta.json only (split layout doc) stays tracked
 
 # ---- models (22MB checkpoints churn history; rebuild/resume is local) ----

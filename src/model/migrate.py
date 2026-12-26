@@ -1,0 +1,174 @@
+"""Legacy -> schema v2 checkpoint migration (name-based column correspondence).
+
+Contract v2 §5/§6. The pre-repair checkpoints were trained on the OLD
+observation layout:
+
+    legacy obs (100 cols) = [92 base | xgb_dir_24, xgb_edge, xgb_vol | 5 state]
+    v2 obs     (99 cols)  = [92 base | xgb_dir_24, xgb_vol_24           | 5 state]
+
+(the old tail order is VERIFIED from the data/processed CSV headers; the
+base 92 names are identical old-vs-new, contract §1). The migration maps
+every NEW obs column to an OLD source column BY NAME:
+
+  * exact name match (92 base + xgb_dir_24 + 5 state cols), or
+  * the documented rename XGB_RENAME: xgb_vol_24 <- xgb_vol (same feature,
+    renamed in v2; its TARGET was corrected — the weight is structurally
+    valid but semantically stale; continued training re-adapts it).
+
+The ONLY dropped legacy column is `xgb_edge` — explicitly named, redundant
+(2*dir-1, contract §1 abolition). Nothing is silently dropped: any new
+column without an old source raises CheckpointCompatError listing the
+missing names. Nothing is fabricated: no zero-fill, no invented columns.
+
+The architecture is UNCHANGED (encoder 256, hidden 256, 3 GRU layers):
+only `encoder.0.weight`'s input width shrinks 100 -> 99. All other
+parameters (GRU, policy, value, reviewer, frame_gate, biases) copy
+verbatim. The migrated checkpoint is stamped with contract-§5 v2 metadata
+(feature names, schema version, REAL xgb artifact sha1) and verified by a
+strict load into a freshly-built model before it is saved.
+
+Usage:
+    python -m src.model.migrate \
+        --checkpoint models/latest.pt --out models/latest_v2.pt \
+        --new-processed data/processed_v2 [--old-processed data/processed] \
+        [--config config/default.json] [--dry-run]
+"""
+import argparse
+import json
+import os
+
+import torch
+
+from .agent import TradingAgent
+from .ckpt import (CheckpointCompatError, build_ckpt_metadata,
+                   strip_orig_mod)
+
+PORTFOLIO_STATE_COUNT = 5
+# state columns, in order (environment.py: n_state = 5)
+LEGACY_STATE_NAMES = ["position", "pnl", "drawdown", "timefrac", "frame"]
+# legacy market tail after the 92 base features (VERIFIED old header order)
+LEGACY_XGB_TAIL = ["xgb_dir_24", "xgb_edge", "xgb_vol"]
+# v2 renames: new name -> legacy source name
+XGB_RENAME = {"xgb_vol_24": "xgb_vol"}
+BASE_FEATURE_COUNT = 92  # contract §1: base causal features, UNCHANGED
+
+
+def legacy_market_names(new_market_names, old_processed=None):
+    """Ordered legacy market-feature names (95 for the pre-v2 build).
+
+    Authoritative source: the header of an OLD processed CSV (data/
+    processed/<asset>_features.csv). Fallback (old dir gone): the 92 base
+    names (identical old-vs-new, verified) + LEGACY_XGB_TAIL.
+    """
+    if old_processed:
+        import pandas as pd
+        for f in sorted(os.listdir(old_processed)):
+            if f.endswith("_features.csv"):
+                head = pd.read_csv(os.path.join(old_processed, f), nrows=0)
+                names = [c for c in head.columns
+                         if c not in ("datetime", "close")]
+                return names
+    return list(new_market_names)[:BASE_FEATURE_COUNT] + LEGACY_XGB_TAIL
+
+
+def build_column_map(old_market, new_market):
+    """old-obs column indices for every new-obs column, BY NAME.
+
+    Returns (idx_list, dropped_legacy_names). Raises CheckpointCompatError
+    listing any new column with no legacy source (never fabricated).
+    """
+    old_obs = list(old_market) + LEGACY_STATE_NAMES
+    new_obs = list(new_market) + LEGACY_STATE_NAMES
+    old_pos = {n: i for i, n in enumerate(old_obs)}
+    idx, missing = [], []
+    for n in new_obs:
+        if n in old_pos:
+            idx.append(old_pos[n])
+        elif n in XGB_RENAME and XGB_RENAME[n] in old_pos:
+            idx.append(old_pos[XGB_RENAME[n]])
+        else:
+            missing.append(n)
+    if missing:
+        raise CheckpointCompatError(
+            f"checkpoint migration: {len(missing)} new obs columns have no "
+            f"legacy source: {missing} (never fabricated — abort)")
+    selected = {old_obs[i] for i in idx}
+    dropped = [n for n in old_obs if n not in selected]
+    return idx, dropped
+
+
+def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
+                       old_processed=None, xgb_artifact_id=None,
+                       dry_run=False):
+    """Migrate one legacy checkpoint to schema v2. Returns a report dict."""
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    state = strip_orig_mod(ck.get("model", ck.get("state_dict", {})))
+    w = state["encoder.0.weight"]
+    old_dim = int(w.shape[1])
+    old_market = legacy_market_names(new_market_names, old_processed)
+    if len(old_market) != old_dim - PORTFOLIO_STATE_COUNT:
+        raise CheckpointCompatError(
+            f"{ckpt_path}: legacy market width {len(old_market)} != "
+            f"encoder input - state ({old_dim - PORTFOLIO_STATE_COUNT})")
+    idx, dropped = build_column_map(old_market, new_market_names)
+    new_state = dict(state)
+    new_state["encoder.0.weight"] = w[:, idx].contiguous()
+
+    meta = build_ckpt_metadata(
+        feature_names=new_market_names,
+        market_count=len(new_market_names),
+        state_count=PORTFOLIO_STATE_COUNT,
+        cfg=cfg,
+        xgb_artifact_id=xgb_artifact_id,
+        arch_version="v3")
+
+    # verify: strict load into a freshly-built v2 model (contract §5)
+    model = TradingAgent(len(new_market_names) + PORTFOLIO_STATE_COUNT,
+                         cfg.get("encoder_size", 256),
+                         cfg.get("hidden_size", 256),
+                         cfg.get("num_gru_layers", 3))
+    model.load_state_dict(new_state, strict=True)
+
+    new_ck = dict(ck)
+    new_ck["model"] = new_state
+    new_ck["feature_count"] = len(new_market_names)
+    new_ck.update(meta)
+    report = {
+        "ckpt": ckpt_path, "out": out_path,
+        "old_dim": old_dim, "new_dim": len(new_market_names) + PORTFOLIO_STATE_COUNT,
+        "dropped_legacy_cols": dropped,
+        "update": ck.get("update"), "artifact_id": xgb_artifact_id,
+        "schema_version": meta["feature_schema_version"],
+    }
+    if not dry_run:
+        d = os.path.dirname(os.path.abspath(out_path))
+        os.makedirs(d, exist_ok=True)
+        tmp = out_path + ".tmp"
+        torch.save(new_ck, tmp)
+        os.replace(tmp, out_path)   # atomic; never overwrites the original
+    report["dry_run"] = dry_run
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--new-processed", default="data/processed_v2")
+    p.add_argument("--old-processed", default="data/processed")
+    p.add_argument("--config", default="config/default.json")
+    p.add_argument("--dry-run", action="store_true")
+    a = p.parse_args()
+    cfg = json.load(open(a.config))
+    schema = json.load(open(os.path.join(a.new_processed,
+                                         "feature_schema.json")))
+    names = schema["feature_names"]
+    rep = migrate_checkpoint(a.checkpoint, a.out, names, cfg,
+                             old_processed=a.old_processed,
+                             xgb_artifact_id=schema["xgb"].get("artifact_id"),
+                             dry_run=a.dry_run)
+    print(json.dumps(rep, indent=1, default=str))
+
+
+if __name__ == "__main__":
+    main()

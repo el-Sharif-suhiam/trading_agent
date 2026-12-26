@@ -39,7 +39,7 @@
   "train_fraction": 0.7,
   "val_fraction": 0.15,
   "data_dir": "data/raw",
-  "processed_dir": "data/processed",
+  "processed_dir": "data/processed_v2",
   "model_dir": "models",
   "log_dir": "logs",
   "eval_every": 50,
