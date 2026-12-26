@@ -32,8 +32,22 @@ def _legacy_state(old_dim=100, encoder_size=32, hidden_size=32, layers=1):
     m = TradingAgent(old_dim, encoder_size, hidden_size, layers)
     W = m.encoder[0].weight
     W.data[:] = torch.arange(W.shape[1], dtype=W.dtype).unsqueeze(0) + 1.0
+    # Adam state mimicking the trainer: momentum saved at the OLD param
+    # shapes (encoder.0 at old width) — the migration must slice it
+    state = {}
+    for i, (n, p) in enumerate(m.named_parameters()):
+        if n == "encoder.0.weight":
+            state[i] = {"step": torch.tensor(1),
+                        "exp_avg": torch.full_like(p, 7.0),
+                        "exp_avg_sq": torch.full_like(p, 3.0)}
+        else:
+            state[i] = {"step": torch.tensor(1),
+                        "exp_avg": torch.zeros_like(p),
+                        "exp_avg_sq": torch.zeros_like(p)}
     ck = {"model": m.state_dict(), "update": 123, "feature_count": old_dim - 5,
-          "config": SMALL_CFG}
+          "config": SMALL_CFG,
+          "optimizer": {"param_groups": [{"lr": 1e-3, "params": list(state)}],
+                        "state": state}}
     return ck, m
 
 
@@ -99,6 +113,19 @@ def test_migrate_roundtrip_strict_load_and_sentinels():
         assert ck2["feature_count"] == 94
         assert ck2["arch_config"]["encoder_size"] == 32
 
+        # optimizer state migrated: sliced layer's momentum carries the SAME
+        # idx and preserves values; everything else kept verbatim
+        opt2 = ck2["optimizer"]
+        names = [n for n, _ in m.named_parameters()]
+        i_enc = names.index("encoder.0.weight")
+        assert opt2["state"][i_enc]["exp_avg"].shape == (32, 99)
+        assert bool((opt2["state"][i_enc]["exp_avg"] == 7.0).all())
+        assert bool((opt2["state"][i_enc]["exp_avg_sq"] == 3.0).all())
+        for i, (n, p) in enumerate(m.named_parameters()):
+            if n != "encoder.0.weight":
+                assert opt2["state"][i]["exp_avg"].shape == tuple(p.shape), n
+                assert bool((opt2["state"][i]["exp_avg"] == 0.0).all()), n
+
 
 def test_migrate_dry_run_no_write():
     ck, _ = _legacy_state()
@@ -156,3 +183,13 @@ def test_migrate_real_checkpoints(name):
         assert ck2.get("xgb_artifact_id") == SCHEMA["xgb"]["artifact_id"]
         assert ck2.get("update") == torch.load(src, map_location="cpu",
                                                weights_only=False).get("update")
+        # optimizer state: sliced layer's momentum (256, 99), rest verbatim
+        opt2 = ck2["optimizer"]
+        assert opt2["state"][0]["exp_avg"].shape == (256, 99)
+        assert opt2["state"][0]["exp_avg_sq"].shape == (256, 99)
+        old_opt = torch.load(src, map_location="cpu",
+                             weights_only=False)["optimizer"]
+        for pidx, entry in opt2["state"].items():
+            if pidx != 0:
+                assert torch.equal(entry["exp_avg"],
+                                   old_opt["state"][pidx]["exp_avg"]), pidx

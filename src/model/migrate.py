@@ -97,6 +97,44 @@ def build_column_map(old_market, new_market):
     return idx, dropped
 
 
+def _migrate_optimizer(opt_sd, param_shapes, idx, old_dim):
+    """Migrate Adam state to the sliced input width.
+
+    param_shapes: name -> new param shape (from the migrated model's
+    named_parameters order, which is exactly the optimizer's param-idx
+    order — verified: idx 0 == encoder.0.weight). Momentum tensors of the
+    sliced layer are column-sliced with the SAME name-based idx; every
+    other tensor must already match its param shape. Any unexpected shape
+    raises loudly — momentum is never silently dropped or faked.
+    """
+    names = list(param_shapes)
+    new_opt = {"param_groups": opt_sd.get("param_groups", []), "state": {}}
+    for pidx, entry in opt_sd.get("state", {}).items():
+        if not isinstance(pidx, int) or pidx >= len(names):
+            raise CheckpointCompatError(
+                f"optimizer state idx {pidx!r} out of range "
+                f"({len(names)} params) — abort")
+        name = names[pidx]
+        target = param_shapes[name]
+        e = dict(entry)
+        for k in ("exp_avg", "exp_avg_sq"):
+            t = e.get(k)
+            if t is None:
+                continue
+            if tuple(t.shape) == target:
+                continue
+            if t.dim() == 2 and t.shape[1] == old_dim and \
+                    target[1] == len(idx) and target[0] == t.shape[0]:
+                e[k] = t[:, idx].contiguous()
+                continue
+            raise CheckpointCompatError(
+                f"optimizer state {name}.{k} shape {tuple(t.shape)} has no "
+                f"migration to param shape {target} — abort (never "
+                "silently dropped)")
+        new_opt["state"][pidx] = e
+    return new_opt
+
+
 def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
                        old_processed=None, xgb_artifact_id=None,
                        dry_run=False):
@@ -133,12 +171,24 @@ def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
     new_ck["model"] = new_state
     new_ck["feature_count"] = len(new_market_names)
     new_ck.update(meta)
+
+    # optimizer state: the trainer restores it verbatim on resume — the
+    # sliced input layer's Adam momentum must be sliced with the SAME idx
+    # or the first opt.step() crashes (100-wide momentum vs 99-wide grads)
+    opt_migrated = False
+    if isinstance(ck.get("optimizer"), dict):
+        param_shapes = {n: tuple(p.shape) for n, p in model.named_parameters()}
+        new_ck["optimizer"] = _migrate_optimizer(
+            ck["optimizer"], param_shapes, idx, old_dim)
+        opt_migrated = True
+
     report = {
         "ckpt": ckpt_path, "out": out_path,
         "old_dim": old_dim, "new_dim": len(new_market_names) + PORTFOLIO_STATE_COUNT,
         "dropped_legacy_cols": dropped,
         "update": ck.get("update"), "artifact_id": xgb_artifact_id,
         "schema_version": meta["feature_schema_version"],
+        "optimizer_migrated": opt_migrated,
     }
     if not dry_run:
         d = os.path.dirname(os.path.abspath(out_path))
