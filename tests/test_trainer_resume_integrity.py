@@ -226,3 +226,62 @@ def test_noop_target_raises_loudly(trainer_env):
     t3 = Trainer(cfg3, device=torch.device("cpu"), resume_path=latest)
     with pytest.raises(RuntimeError, match="Nothing to train"):
         t3.train()
+
+
+def _set_schema_artifact(tmp, artifact_id):
+    sp = tmp / "processed" / "feature_schema.json"
+    sch = json.load(open(sp))
+    sch["xgb"] = {"artifact_id": artifact_id}
+    json.dump(sch, open(sp, "w"))
+
+
+def test_resume_warns_loudly_on_xgb_artifact_mismatch(trainer_env, capsys):
+    """Contract §5: the checkpoint records WHICH xgb artifact built its
+    features. Resuming onto a different artifact must never be silent —
+    the weights are dimension-compatible but the two xgb feature columns
+    shift distribution (measured 2026-12-28: corr 0.88-0.94, mean|Δ|
+    ~0.08 dir / ~0.05 vol prob units)."""
+    tmp = trainer_env
+    _set_schema_artifact(tmp, "a" * 40)                 # id at TRAIN time
+    cfg = _cfg(tmp, updates=1, eval_every=1000)
+    t1 = Trainer(cfg, device=torch.device("cpu"))
+    t1.train()
+    ck = torch.load(os.path.join(cfg["model_dir"], "latest.pt"),
+                    map_location="cpu", weights_only=False)
+    assert ck["xgb_artifact_id"] == "a" * 40            # stamped at save
+    capsys.readouterr()
+
+    # ---- mismatch: schema now carries a DIFFERENT artifact id ----
+    _set_schema_artifact(tmp, "b" * 40)
+    Trainer(cfg, device=torch.device("cpu"),
+            resume_path=os.path.join(cfg["model_dir"], "latest.pt"))
+    out = capsys.readouterr().out
+    assert "XGB ARTIFACT MISMATCH" in out
+    assert "a" * 12 in out and "b" * 12 in out
+
+    # ---- matching id -> no warning ----
+    _set_schema_artifact(tmp, "a" * 40)
+    Trainer(cfg, device=torch.device("cpu"),
+            resume_path=os.path.join(cfg["model_dir"], "latest.pt"))
+    assert "XGB ARTIFACT MISMATCH" not in capsys.readouterr().out
+
+    # ---- missing id in schema -> cannot-verify notice, not silence ----
+    sp = tmp / "processed" / "feature_schema.json"
+    sch = json.load(open(sp)); sch.pop("xgb"); json.dump(sch, open(sp, "w"))
+    Trainer(cfg, device=torch.device("cpu"),
+            resume_path=os.path.join(cfg["model_dir"], "latest.pt"))
+    assert "cannot verify artifact continuity" in capsys.readouterr().out
+
+
+def test_negative_train_more_updates_raises_loudly(trainer_env):
+    """train_more_updates < 0 must hit the same loud RuntimeError, never a
+    silent rewind of the effective target."""
+    tmp = trainer_env
+    cfg = _cfg(tmp, updates=2, eval_every=1000)
+    t1 = Trainer(cfg, device=torch.device("cpu"))
+    t1.train()
+    latest = os.path.join(cfg["model_dir"], "latest.pt")
+    cfg2 = _cfg(tmp, updates=2, train_more_updates=-3, eval_every=1000)
+    t2 = Trainer(cfg2, device=torch.device("cpu"), resume_path=latest)
+    with pytest.raises(RuntimeError, match="Nothing to train"):
+        t2.train()

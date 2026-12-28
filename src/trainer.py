@@ -273,6 +273,24 @@ class Trainer:
         self.update_i = ck.get("update", 0)
         self.best_val = ck.get("best_val", -np.inf)
         self.stable_val = ck.get("stable_val", -np.inf)
+        # contract §5: the checkpoint records WHICH xgb artifact built its
+        # features. Resuming onto a different artifact is legal (weights are
+        # dimension-compatible) but must never be silent — the two xgb feature
+        # columns shift distribution and the model pays a re-adaptation cost.
+        ck_art = ck.get("xgb_artifact_id")
+        cur_art = _xgb_artifact_id(self.cfg, self.cfg["processed_dir"])
+        if ck_art and cur_art and ck_art != cur_art:
+            print(f"  [compat] XGB ARTIFACT MISMATCH: checkpoint trained on "
+                  f"{ck_art[:12]}… but processed_dir now builds features with "
+                  f"{cur_art[:12]}… — weights are compatible (same schema), "
+                  f"but xgb_dir_24/xgb_vol_24 inputs shift; expect a brief "
+                  f"re-adaptation period. Measured (2026-12-28): corr "
+                  f"0.88-0.94, mean|Δ| ~0.08 dir / ~0.05 vol prob units.",
+                  flush=True)
+        elif ck_art and not cur_art:
+            print(f"  [compat] checkpoint carries xgb_artifact_id {ck_art[:12]}… "
+                  f"but current feature_schema.json has none — cannot verify "
+                  f"artifact continuity.", flush=True)
         self.adapt = ck.get("adapt", self.adapt)
         self.eval_records = ck.get("eval_history", [])
         self._restore_rng(ck.get("rng"))

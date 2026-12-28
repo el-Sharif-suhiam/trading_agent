@@ -85,6 +85,18 @@ mismatch. All loaders (trainer/evaluate/backtest/paper_trader) validate.
 Old checkpoints (95 features) load ONLY where dimensions match; a mismatch
 produces a clear diagnostic — never a raw torch tensor error.
 
+**Resume-time artifact continuity (added 2026-12-28)**: the trainer stamps the
+CURRENT `feature_schema.json → xgb.artifact_id` into every save, and on resume
+compares the checkpoint's `xgb_artifact_id` with the current one. A mismatch
+prints a loud `[compat] XGB ARTIFACT MISMATCH` warning (ids + the measured
+input shift) but PROCEEDS — weights are dimension-compatible; the two xgb
+feature columns shift distribution and the model re-adapts. A checkpoint id
+with no schema-side id prints "cannot verify artifact continuity". Neither
+case is silent; neither is a hard error. Measured for the 2026-12-28 rebuild
+(old 47a4934bf8… → new 114326d2e2…): corr 0.88 (dir) / 0.94–0.98 (vol),
+mean|Δ| ≈ 0.08 dir / 0.05 vol prob units, scaler essentially unchanged
+(`reports/pretraining_validation/B_xgb_artifact_comparison.md`).
+
 ## 6. Distillation mapping (distill.py)
 
 - Student obs row = [94 market | 5 state]; teacher expects [92 market | 5 state].

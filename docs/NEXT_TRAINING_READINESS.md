@@ -1,19 +1,42 @@
 # NEXT_TRAINING_READINESS.md — Operational guide for the next training session
 
-> Written 2026-12-28 by the QA/readiness agent (Agent E). Report-only deliverable;
-> nothing in this guide has been executed except the verifications noted.
+> Written 2026-12-28 by the QA/readiness agent (Agent E); updated same day by the
+> final pre-training validation pass (rebuild + resume verification completed —
+> see §2 and `reports/pretraining_validation/`).
 > Binding references: `docs/CONTRACT_v2.md`, `AGENTS.md` (section 0 sacred rules).
 
-## 0. TL;DR — the four pre-conditions
+## 0. TL;DR — current state and the two remaining pre-conditions
 
-1. **Rebuild the processed dataset** — the artifact in `data/processed_v2` is
-   LEGACY (no `max_label_end_ts`); the new fail-loud code rejects it.
-   Exact command in §2.
-2. **Set `train_more_updates` in config** — `latest.pt` is already at
-   update 40000 = `cfg["updates"]`; a plain resume now raises the new loud
-   `RuntimeError` instead of silently no-oping. Set `"train_more_updates": 8000`.
-3. **Tests green** — 169 passed + `compileall` clean as of this writing.
-4. **Owner approval** — per AGENTS.md §7 protocol (plan → approval → execute).
+DONE (verified, not assumed):
+
+1. ✅ **Dataset rebuilt** — `data/processed_v2` now carries the cutoff-bearing
+   artifact (`xgb_artifact_id=114326d2e2…`, `max_label_end_ts=2024-11-22 10:00`,
+   59 folds) on raw data refreshed to 2026-12-27 22:00 UTC. Legacy-artifact
+   fail-closed behavior no longer triggers; LivePipeline constructs.
+2. ✅ **Resume semantics verified on the REAL checkpoint** — dry-run resume of
+   `models/latest.pt` loads at update 40000; with the current config it raises
+   the loud `RuntimeError: Nothing to train` (proving precondition below is
+   real); with `train_more_updates` it trains (smoke: update 40001 executed,
+   healthy kl/ent, clean budget stop, new save carries RNG + the new artifact id).
+3. ✅ **XGB artifact swap quantified** — old→new on identical inputs: corr 0.88
+   (dir) / 0.94–0.98 (vol), mean|Δ| ≈ 0.08 dir / 0.05 vol prob units; scaler
+   essentially unchanged; old artifact's vol semantics were ALREADY forward
+   realized vol (Variant B ablation unnecessary). Resume now WARNS loudly on
+   artifact mismatch (no longer silent).
+4. ✅ **Tests green** — 178 passed (2026-12-28, includes the new
+   advantage-decomposition and artifact-mismatch tests).
+5. ✅ **Raw-data freshness contradiction resolved** — all 20 raw CSVs verified
+   to end 2026-12-27 22:00 UTC (the earlier "2026-10-30" tail reading was
+   pre-refresh state).
+
+REMAINING before launch:
+
+1. **Set `train_more_updates` in config** — `latest.pt` sits exactly at
+   `cfg["updates"]=40000`; a plain resume raises the loud `RuntimeError`.
+   Exact value and rationale in §4 (`"train_more_updates": 8000`).
+2. **Owner approval** — per AGENTS.md §7 protocol (plan → approval → execute),
+   including the owner's decision on the mean-bias calibration question
+   (§3 + `reports/pretraining_validation/A_reward_audit_advantage_decomposition.md`).
 
 NEVER use `split=test` / `split=unseen_test` for experiments during training.
 Unseen assets (ADA/DOT/LTC) stay out of training (sacred rule 11).
@@ -34,19 +57,15 @@ Unseen assets (ADA/DOT/LTC) stay out of training (sacred rule 11).
   change). `_restore_rng` tolerates this (returns False, logs a warning) —
   resuming them is safe; the FIRST save of the next session will start carrying
   RNG state.
-- Dataset: `data/processed_v2` is schema v2 (94 market + 5 state = 99) BUT its
-  `xgb_global.joblib` lacks `max_label_end_ts` → **it is a LEGACY artifact**
-  under the new temporal-validity contract (§10). Consequences, verified live:
-  - `LivePipeline(processed_dir="data/processed_v2")` raises `FeatureSchemaError`
-    at construction (fail-closed — paper trading stays blocked until rebuild). ✅ intended
-  - `load_global_artifact(...)` default-strict rejects it for unseen use. ✅ intended
-  - A rebuild is REQUIRED before training/paper regardless (new manifest
-    columns + cutoff-bearing artifact + refreshed raw data, §2).
+- Dataset: `data/processed_v2` is schema v2 (94 market + 5 state = 99) and its
+  `xgb_global.joblib` NOW carries `max_label_end_ts=2024-11-22 10:00`,
+  `train_cutoff_ts`, `generation_id`, `target_definitions`,
+  `training_config_fingerprint` (post-rebuild, 2026-12-28 — no longer legacy).
+  LivePipeline constructs; strict loaders accept it.
 
-## 2. Required dataset version — rebuild (exact command)
+## 2. Dataset rebuild — DONE and verified (2026-12-28)
 
-Rebuild on the **refreshed raw data** (raw now ends 2026-12-27 22:00 UTC for all
-20 assets — see §6 below):
+The rebuild below was executed and accepted (historical record of the command):
 
 ```bash
 .venv/bin/python -m src.dataset build \
@@ -56,25 +75,18 @@ Rebuild on the **refreshed raw data** (raw now ends 2026-12-27 22:00 UTC for all
     --config config/default.json
 ```
 
-Acceptance checks after the build (all must hold):
+Acceptance checks — ALL HOLD on the current `data/processed_v2`:
 
 - `feature_schema.json`: `schema_version=2`, 94 names, `state_dim=99`,
-  `xgb.artifact_id` non-empty and DIFFERENT from `47a4934bf8b29275e4da7c23687b65b8d9babf2e`
-  (the legacy id) — the artifact now carries `max_label_end_ts`.
-- Every manifest row has the new columns filled:
-  `xgb_artifact_id, xgb_cutoff_ts, valid_start_ts, valid_end_ts, excluded_rows,
-  valid_rows, feature_schema_version, built_utc`.
-- Unseen manifests: `xgb_valid_idx` > 0 (first row strictly after
-  `xgb_cutoff_ts`), `excluded_rows == xgb_valid_idx`.
-- `models/latest.pt` `xgb_artifact_id` (47a4934bf8…) will NO LONGER match the
-  new artifact id — **expected**. The xgb columns' target semantics are
-  unchanged; the artifact is refit on the same eligible train rows plus
-  refreshed history. Continue on top of learning (rule 12); do NOT migrate
-  (dimensions are identical); do NOT restart from scratch.
-- Re-run the suite: `.venv/bin/python -m pytest tests/ -q` — all green.
-
-Note: a rebuild rewrites `data/processed_v2/` in place. `data/raw` backup:
-`/tmp/opencode/raw_backup_20261228.tar.gz` (pre-refresh state, 20 files, verified).
+  `xgb.artifact_id = 114326d2e2d143dd0e7769e2d63aaed6a7536da8` (≠ legacy
+  `47a4934bf8b2…`); artifact carries `max_label_end_ts = 2024-11-22 10:00`.
+- Manifests carry the new columns (`xgb_artifact_id, xgb_cutoff_ts,
+  valid_start_ts, valid_end_ts, excluded_rows, valid_rows,
+  feature_schema_version, built_utc`); unseen manifests have
+  `xgb_valid_idx > 0` (ADA 42867, LTC 42867, DOT 37336).
+- Raw data ends 2026-12-27 22:00 UTC for all 20 assets (verified by tail).
+- Determinism: the rebuild is byte-identical on re-run (proven 2026-12-27).
+- Old build archived at `data/processed_v2_pre_rebuild/` (kept, not deleted).
 
 ## 3. Recommended starting checkpoint — **`models/latest.pt` (update 40000)**
 
@@ -94,13 +106,17 @@ Evidence:
   latest@40000 mean alpha +0.16%, stable@39050 +0.48%, both purity ≈ 0.
   Neither passes the gate criteria (alpha ≥ +0.5%, t > 2, purity > 0) — the
   reason the next wave is training, not deployment.
-- Known issue to carry into the session: `reward_audit` on `latest.pt`
-  reproduces a **dominance FAIL** (money variance share 76.3% = OK, but shaped
-  mean-bias share 97.3% > 50% — ecstasy+timing+bleed means dominate the money
-  mean). Verified identical under pre-change code, i.e. it is a property of the
-  current checkpoint/calibration, NOT of Agent C's additive diagnostics.
-  It must be revisited before any gate (W3 rule: re-audit after any
-  coefficient change).
+- Known issue carried into the session (owner decision pending — W3/B3):
+  `reward_audit` on `latest.pt` reproduces a **dominance FAIL** (money variance
+  share 77.1% = OK, but shaped mean-bias share 97.5% > 50%). The
+  advantage-space decomposition (2026-12-28,
+  `reports/pretraining_validation/A_reward_audit_advantage_decomposition.md`)
+  shows this is **structural, not a metric artifact**: bleed (drawdown shaping)
+  carries 29.7–30.4% of ADVANTAGE variance — more than money's 24.7% — with a
+  near-orthogonal direction (corr +0.11), on BOTH latest and best. All shaped
+  terms are aligned-or-orthogonal (corr ≥ 0), none perverse; cosine(adv_full,
+  adv_money) ≈ 0.73–0.75. The reward is NOT modified (task rule); the three
+  calibration levers are owner decisions (see report A).
 
 ## 4. Recommended configuration
 
@@ -139,12 +155,34 @@ Only ONE change, evidence-backed:
 ./trainctl.sh stop
 ```
 
+**The numeric argument = HOURS FOR THAT SESSION ONLY** (trainctl.sh maps it to
+`--time-budget-hours`; it is NOT a target update count). Resolution of the
+former `resume 8` vs `resume 31` contradiction: 8000 updates × ~14 s/update ≈
+31 h of GPU — the FULL wave needs ~4 sessions of 8 h each (the hardware policy
+in this section). `resume 8` starts session 1 of ~4; each later session
+auto-resumes from `models/latest.pt` and recomputes the relative target (§4).
+`resume 31` (one 31 h unattended session in the older audit report) contradicts
+the 8 h session policy and is NOT recommended.
+
 Hardware-aware notes (8GB VRAM / 16GB RAM — the proven envelope):
 
 - Rollout buffers live pinned on CPU; the GPU only streams obs + activations.
   Do NOT raise `num_envs` or `rollout_steps` without measuring VRAM first.
 - 8h budget/session, 5-min checkpoints, resumable at any update — no reason to
   run unattended sessions longer than the budget.
+
+Expected FIRST output of session 1 (verified 2026-12-28 — all three lines are
+correct behavior, not errors):
+
+```
+  [compat] XGB ARTIFACT MISMATCH: checkpoint trained on 47a4934bf8b2… but
+           processed_dir now builds features with 114326d2e2d1… — weights are
+           compatible (same schema), but xgb_dir_24/xgb_vol_24 inputs shift;
+           expect a brief re-adaptation period. Measured (2026-12-28): corr
+           0.88-0.94, mean|Δ| ~0.08 dir / ~0.05 vol prob units.
+  [adapt] hyper-param state reset on resume (fresh LR/entropy)
+  [updates] resume at 40000 + train_more_updates 8000 -> target 48000
+```
 
 ## 6. Data state (refreshed 2026-12-28, verified)
 
@@ -190,23 +228,23 @@ Watch the progress line (`update N/48000 portfolio=… val=… best=… stable=�
 
 ## 8. Known open items for the owner/orchestrator (blocking NONE of the above)
 
-1. **Unseen-boundary enforcement gap in evaluation** (found in QA, needs an
-   owner decision + small fix): `derive_unseen_valid_idx` is correctly
-   timestamp-based and the training sampler enforces it
-   (`dataset.py::sample`: `lo = max(start+M, xgb_valid_idx+M)`), and manifests
-   record `excluded_rows` — but the evaluation entry points do NOT clamp:
-   `fair_eval.py::sample_starts`/`sample_starts_nonoverlap` use
-   `lo = a["start"] + margin` and `evaluate.py::run/run_batch/run_regime`
-   likewise. After the rebuild, an unseen segments eval could still place
-   segments over pre-cutoff rows (whose xgb columns were scored by the
-   artifact trained up to the cutoff — exactly the §10 leakage). Suggested
-   fix (one line each): honor `a.get("xgb_valid_idx", 0)` as the lower bound
-   alongside `a["start"]` in those three functions. Not implemented here
-   (report-only).
-2. Dominance-gate FAIL on latest@40000 (§3) — revisit doctrine calibration
-   (W3) with the owner before the next gate round.
-3. Legacy artifact in `data/processed_v2` blocks LivePipeline/paper until the
-   §2 rebuild — intended fail-closed; rebuild resolves it, no code change.
+1. ~~Unseen-boundary enforcement gap in evaluation~~ — **FIXED** (verified
+   2026-12-28): `fair_eval.py::sample_starts` and `sample_starts_nonoverlap`
+   now clamp to `xgb_valid_idx` (`lo = max(start+margin, xgb_valid_idx+margin)`),
+   as do all three `evaluate.py` entry points. The §10 leakage window is closed.
+2. Dominance-gate FAIL on latest@40000 (§3) — **quantified and reframed** by the
+   advantage-space decomposition (report A): structural bleed-dominance in
+   advantage variance (29.7–30.4% > money 24.7%, corr +0.11), identical on
+   latest and best. Owner decision required on the three calibration levers;
+   the reward code was NOT touched.
+3. ~~Legacy artifact blocks LivePipeline/paper~~ — **RESOLVED** by the §2
+   rebuild: the artifact now carries `max_label_end_ts`; fail-closed no longer
+   triggers; paper trading is technically unblocked (still gated by the
+   training→validation→unseen→backtest→paper sequence, rule 14).
+4. `xgb_vol_24` Variant B ablation (`migrate.py --reset-feature`) — **VERDICT:
+   unnecessary for correctness** (report B): the old artifact's vol model was
+   empirically already a forward-realized-vol classifier (AUC 0.709 vs
+   fwd_vol>thr; 0.528 vs |fwd move|). Retained as an optional experiment only.
 
 ---
 *Sacred rules untouched: Spot only, no riba, one shared model, model decides
