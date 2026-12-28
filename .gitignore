@@ -23,6 +23,7 @@ data/raw/
 data/processed/*.csv
 data/processed/*.joblib
 data/processed_v2/
+data/processed_v2_pre_rebuild/
 # meta.json only (split layout doc) stays tracked
 
 # ---- models (22MB checkpoints churn history; rebuild/resume is local) ----

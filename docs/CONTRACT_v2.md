@@ -69,9 +69,11 @@ must be approved by the orchestrator BEFORE implementation.
   scaler fit on train rows >= xgb_valid_idx only → transform all → manifests
   (train/validation/test + xgb_valid_idx column) + feature_schema.json.
 - Stage B (unseen): same base features → SAME frozen global artifact → same
-  scaler → unseen manifest (xgb_valid_idx = 0-equivalent: valid from start,
-  since the final model is causal for post-train data).
-- Rebuild must be deterministic given same raw data + config seed.
+  scaler → unseen manifest. `xgb_valid_idx` = first row STRICTLY after the
+  artifact's `max_label_end_ts` (derived per asset, NEVER 0 — contract v2
+  section 10). Missing cutoff (legacy artifact) → hard error.
+- Rebuild must be deterministic given same raw data + config seed
+  (manifests: all content columns; `built_utc` is wall-clock bookkeeping).
 
 ## 5. Checkpoint metadata (ckpt.py + trainer.py)
 
@@ -131,9 +133,41 @@ produces a clear diagnostic — never a raw torch tensor error.
 "xgb_max_train_rows": 150000
 ```
 
-## 10. Test ownership (no overlaps)
+## 10. Temporal validity (contract v2 section 3.1 — max_label_end_ts)
 
-- A: tests/test_xgb_temporal.py
+> Added 2026-12-27 (Agent A) after confirmed cross-asset temporal leakage:
+> the final artifact's training data reached up to `min_train_end` while
+> unseen manifests recorded `xgb_valid_idx = 0` — unseen rows from 2020
+> through the cutoff were scored by a model containing other assets' data
+> up to that same wall-clock time.
+
+- **Artifacts must carry `max_label_end_ts`**: the maximum `label_end_ts`
+  over the rows ACTUALLY included in the final refit (computed by
+  `fit_global_walkforward` from the fitting data — never a manual constant;
+  also carries `train_start_ts`, `train_cutoff_ts`, `training_assets`,
+  `target_definitions`, `purge_rule`, `training_config_fingerprint` =
+  `generation_id`).
+- **Unseen evaluation is valid ONLY strictly AFTER `max_label_end_ts`**:
+  per unseen asset, `xgb_valid_idx` = first row index whose datetime is
+  strictly after the cutoff (`derive_unseen_valid_idx`). Rows before it are
+  excluded (`excluded_rows` in the manifest). No relaxation of the cutoff;
+  an asset with no row after the cutoff raises a loud error.
+- **Legacy artifacts without a cutoff → unseen evaluation UNAVAILABLE**:
+  `load_global_artifact(path)` (default `require_cutoff=True`) REJECTS
+  them; `load_global_artifact(path, require_cutoff=False)` is the EXPLICIT
+  compatibility path returning `max_label_end_ts = None` — callers feeding
+  unseen generation must treat `cutoff=None` as unavailable and FAIL
+  LOUDLY, never silently assume 0 or the beginning of time.
+- **Manifest fields (every split)**: `symbol, file, start_idx, end_idx,
+  xgb_valid_idx, xgb_artifact_id, xgb_cutoff_ts, valid_start_ts,
+  valid_end_ts, excluded_rows, valid_rows, feature_schema_version,
+  built_utc`. `built_utc` is the only non-deterministic column; all other
+  columns are byte-identical across rebuilds.
+- The scaler path is unchanged: fit on train rows `>= xgb_valid_idx` only.
+
+## 11. Test ownership (no overlaps)
+
+- A: tests/test_xgb_temporal.py, tests/test_xgb_causal_unseen.py
 - B: tests/test_dataset_schema.py, tests/test_pipeline_incremental.py
 - C: tests/test_distill_compat.py
 - D: tests/test_safety_runtime.py

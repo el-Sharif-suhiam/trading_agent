@@ -86,7 +86,20 @@ def test_manifest_splits_correct(built):
     # unseen stage B
     u = _manifest(processed, "unseen_test")
     assert sorted(u.symbol.tolist()) == sorted(UNSEEN)
-    assert (u.end_idx == N).all() and (u.xgb_valid_idx == 0).all()
+    assert (u.end_idx == N).all()
+    # temporal validity (contract v2 temporal section): xgb_valid_idx is the
+    # first row STRICTLY AFTER the artifact cutoff — NOT 0 (old leaky bug)
+    _, meta = load_global_artifact(
+        os.path.join(processed, "xgb_global.joblib"), require_cutoff=False)
+    cutoff = pd.Timestamp(meta["max_label_end_ts"])
+    for _, r in u.iterrows():
+        assert int(r.xgb_valid_idx) > 0
+        assert int(r.excluded_rows) == int(r.xgb_valid_idx)
+        df = pd.read_csv(os.path.join(processed, r.file),
+                         usecols=["datetime"])
+        ts = pd.to_datetime(df.datetime, utc=True)
+        assert ts.iloc[int(r.xgb_valid_idx) - 1] <= cutoff
+        assert ts.iloc[int(r.xgb_valid_idx)] > cutoff
 
 
 def test_xgb_valid_idx_consistent_with_nan_warmup(built):
@@ -169,9 +182,14 @@ def test_rebuild_deterministic_manifest_bytes(built, tmp_path):
     build(str(raw_dir), str(processed2), unseen_symbols=UNSEEN,
           config_path=str(cfg_path))
     for split in ("train", "validation", "test", "unseen_test"):
-        a = (processed / f"{split}_manifest.csv").read_bytes()
-        b = (processed2 / f"{split}_manifest.csv").read_bytes()
-        assert a == b, f"{split}_manifest.csv differs across rebuilds"
+        a = pd.read_csv(processed / f"{split}_manifest.csv")
+        b = pd.read_csv(processed2 / f"{split}_manifest.csv")
+        # built_utc is wall-clock bookkeeping (like schema created_utc);
+        # every CONTENT column must be byte-identical across rebuilds
+        a = a.drop(columns=["built_utc"])
+        b = b.drop(columns=["built_utc"])
+        assert a.equals(b), f"{split}_manifest.csv content differs across " \
+            "rebuilds (excluding built_utc)"
 
 
 def test_artifact_roundtrip_loads_and_validates(built, tmp_path):

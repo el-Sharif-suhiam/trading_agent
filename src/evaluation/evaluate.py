@@ -15,7 +15,8 @@ def _start_margin(window):
 
 def run(model, asset, cfg, device):
     steps = asset["end"] - asset["start"] - cfg["window"] - 1
-    start = asset["start"] + _start_margin(cfg["window"])
+    start = max(asset["start"] + _start_margin(cfg["window"]),
+                 asset.get("xgb_valid_idx", 0) + _start_margin(cfg["window"]))
     env = SpotTradingEnv(asset["features"], asset["close"], asset["start"], asset["end"],
                          cfg["window"], max(1, steps), cfg["fee"], cfg["slippage"],
                          cfg["initial_cash"])
@@ -41,7 +42,8 @@ def run_batch(model, assets, cfg, device, batch_size=16):
     envs, starts, remaining = [], [], []
     for asset in assets:
         steps = asset["end"] - asset["start"] - cfg["window"] - 1
-        s = asset["start"] + _start_margin(cfg["window"])
+        s = max(asset["start"] + _start_margin(cfg["window"]),
+                 asset.get("xgb_valid_idx", 0) + _start_margin(cfg["window"]))
         env = SpotTradingEnv(asset["features"], asset["close"], asset["start"], asset["end"],
                              cfg["window"], max(1, steps), cfg["fee"], cfg["slippage"],
                              cfg["initial_cash"])
@@ -109,7 +111,8 @@ def run_regime(model, asset, cfg, device, n_segments=3, seg_steps=512):
     rng = np.random.default_rng(7)
     segs = []
     for _ in range(n_segments):
-        lo = asset["start"] + _start_margin(cfg["window"])
+        lo = max(asset["start"] + _start_margin(cfg["window"]),
+                 asset.get("xgb_valid_idx", 0) + _start_margin(cfg["window"]))
         hi = asset["end"] - seg_steps - 1
         if hi <= lo:
             continue
@@ -155,12 +158,31 @@ def main():
         print(f"[fair] {a.checkpoint} | {a.split} | update={ck.get('update')} "
               f"| {agg['n_segments']} segments × {cfg.get('rollout_steps', 512)}h")
         print(f"  alpha mean {agg['alpha_mean_pct']:+.2f}%  median {agg['alpha_median_pct']:+.2f}%  "
-              f"t={agg['alpha_t']:+.2f}")
+              f"t={agg['alpha_t']:+.2f}  (segment-level — DESCRIPTIVE only)")
         print(f"  beat buyhold {100*agg['beat_buyhold']:.0f}%  positive {100*agg['positive']:.0f}%  "
               f"purity {agg['purity']:+.3f}  dd {agg['max_drawdown']*100:.1f}%")
         print(f"  model {agg['model_ret_pct']:+.2f}%  buyhold {agg['buyhold_ret_pct']:+.2f}%")
+        # ---- inferential (asset-level): the honest significance test ----
+        if agg["ci_reliable"]:
+            print(f"  ASSET-LEVEL alpha {agg['asset_alpha_mean_pct']:+.2f}%  "
+                  f"t={agg['asset_alpha_t']:+.2f}  "
+                  f"CI95 [{agg['ci95_low']:+.2f}%, {agg['ci95_high']:+.2f}%]")
+        else:
+            print(f"  ASSET-LEVEL alpha {agg['asset_alpha_mean_pct']:+.2f}%  "
+                  f"t={agg['asset_alpha_t']:+.2f}  CI95: UNRELIABLE "
+                  f"(only {agg['n_assets']} assets < 5 — no CI reported)")
+        print(f"  units: {agg['independent_units']} (n={agg['n_assets']})  "
+              f"overlapping segment pairs: {agg['segment_overlap']}  "
+              f"net of fee {cfg.get('fee')} + slippage {cfg.get('slippage')}")
+        print(f"  turnover {agg['turnover']:.2f}x  trades/seg {agg['trades_per_segment']:.1f}  "
+              f"exposure {100*agg['market_exposure']:.0f}%  "
+              f"win {100*agg['win_rate']:.0f}%  "
+              + (f"profit factor {agg['profit_factor']:.2f}"
+                 if agg["profit_factor"] is not None else "profit factor n/a"))
         for pa in res["per_asset"]:
-            print(f"    {pa['symbol']:12s} n={pa['n']:2d} alpha={pa['alpha_pct']:+7.2f}% purity={pa['purity']:+.2f}")
+            print(f"    {pa['symbol']:12s} n={pa['n']:2d} alpha={pa['alpha_pct']:+7.2f}% "
+                  f"purity={pa['purity']:+.2f} exposure={100*pa['exposure']:.0f}% "
+                  f"trades={pa['trades']:.1f} turn={pa['turnover']:.2f}x")
         return
     for x in ds.assets:
         print(x["symbol"], run(model, x, cfg, device))

@@ -51,6 +51,38 @@ LEGACY_XGB_TAIL = ["xgb_dir_24", "xgb_edge", "xgb_vol"]
 # v2 renames: new name -> legacy source name
 XGB_RENAME = {"xgb_vol_24": "xgb_vol"}
 BASE_FEATURE_COUNT = 92  # contract §1: base causal features, UNCHANGED
+# the ONLY feature names eligible for --reset-feature (ablation): the v2
+# xgb columns. Base causal features and portfolio-state columns are
+# NEVER reset — they carry real learned meaning; the xgb columns are the
+# ones whose TARGET was redefined in v2 (stale migrated weights).
+RESETTABLE_FEATURES = ("xgb_dir_24", "xgb_vol_24")
+
+
+def resolve_reset_indices(new_market_names, reset_features):
+    """Indices of the named features in the NEW market layout, for ablation.
+
+    Only v2 xgb features may be reset (RESETTABLE_FEATURES). A base or
+    state column — or any unknown name — raises a CLEAR error: an ablation
+    that quietly zeroed a real market feature would corrupt the model.
+    """
+    names = list(new_market_names)
+    idxs = []
+    for name in reset_features:
+        if name not in RESETTABLE_FEATURES:
+            raise CheckpointCompatError(
+                f"reset-feature '{name}' is not a v2 xgb feature. Only "
+                f"{list(RESETTABLE_FEATURES)} may be reset — base causal "
+                "features and portfolio-state columns are protected (their "
+                "weights carry real learned meaning; the xgb targets were "
+                "redefined in schema v2).")
+        if name not in names:
+            raise CheckpointCompatError(
+                f"reset-feature '{name}' not found in the new feature_names "
+                f"(len {len(names)}) — schema mismatch")
+        idxs.append(names.index(name))
+    if not idxs:
+        raise CheckpointCompatError("reset-feature: empty list after filtering")
+    return sorted(set(idxs))
 
 
 def legacy_market_names(new_market_names, old_processed=None):
@@ -137,8 +169,17 @@ def _migrate_optimizer(opt_sd, param_shapes, idx, old_dim):
 
 def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
                        old_processed=None, xgb_artifact_id=None,
-                       dry_run=False):
-    """Migrate one legacy checkpoint to schema v2. Returns a report dict."""
+                       dry_run=False, reset_features=None):
+    """Migrate one legacy checkpoint to schema v2. Returns a report dict.
+
+    reset_features (ablation variant B): optional list of v2 xgb feature
+    NAMES (see resolve_reset_indices). After the normal slice migration,
+    the input-column weights of encoder.0.weight for those features are
+    zeroed AND the matching Adam momentum columns (exp_avg/exp_avg_sq) at
+    the same input indices — so stale momentum cannot reintroduce the old
+    (wrong-target) direction on the first steps. Bias untouched; every
+    other parameter bit-identical to the un-ablated migration.
+    """
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state = strip_orig_mod(ck.get("model", ck.get("state_dict", {})))
     w = state["encoder.0.weight"]
@@ -151,6 +192,13 @@ def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
     idx, dropped = build_column_map(old_market, new_market_names)
     new_state = dict(state)
     new_state["encoder.0.weight"] = w[:, idx].contiguous()
+
+    # ablation variant B: zero the named feature's input columns AFTER the
+    # slice (indices are in the NEW layout, resolved by NAME — never position)
+    reset_idx = resolve_reset_indices(new_market_names, reset_features) \
+        if reset_features else []
+    if reset_idx:
+        new_state["encoder.0.weight"][:, reset_idx] = 0.0
 
     meta = build_ckpt_metadata(
         feature_names=new_market_names,
@@ -181,6 +229,20 @@ def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
         new_ck["optimizer"] = _migrate_optimizer(
             ck["optimizer"], param_shapes, idx, old_dim)
         opt_migrated = True
+        if reset_idx:
+            # momentum zeroed at the SAME new-layout input indices, or the
+            # first opt.step() would rebuild the stale column direction
+            names = list(param_shapes)
+            i_enc = names.index("encoder.0.weight")
+            entry = new_ck["optimizer"]["state"].get(i_enc)
+            if entry is None:
+                raise CheckpointCompatError(
+                    "reset-feature: optimizer state has no entry for "
+                    "encoder.0.weight — cannot zero its momentum")
+            for k in ("exp_avg", "exp_avg_sq"):
+                t = entry.get(k)
+                if t is not None:
+                    t[:, reset_idx] = 0.0
 
     report = {
         "ckpt": ckpt_path, "out": out_path,
@@ -189,6 +251,8 @@ def migrate_checkpoint(ckpt_path, out_path, new_market_names, cfg,
         "update": ck.get("update"), "artifact_id": xgb_artifact_id,
         "schema_version": meta["feature_schema_version"],
         "optimizer_migrated": opt_migrated,
+        "reset_features": list(reset_features or []),
+        "reset_feature_indices": reset_idx,
     }
     if not dry_run:
         d = os.path.dirname(os.path.abspath(out_path))
@@ -208,6 +272,12 @@ def main():
     p.add_argument("--old-processed", default="data/processed")
     p.add_argument("--config", default="config/default.json")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--reset-feature", action="append", default=[],
+                   metavar="NAME",
+                   help="ablation variant B: zero the named v2 xgb feature's "
+                        "input weights + Adam momentum columns after the "
+                        "slice migration (repeatable; only xgb_dir_24 / "
+                        "xgb_vol_24 allowed)")
     a = p.parse_args()
     cfg = json.load(open(a.config))
     schema = json.load(open(os.path.join(a.new_processed,
@@ -216,7 +286,8 @@ def main():
     rep = migrate_checkpoint(a.checkpoint, a.out, names, cfg,
                              old_processed=a.old_processed,
                              xgb_artifact_id=schema["xgb"].get("artifact_id"),
-                             dry_run=a.dry_run)
+                             dry_run=a.dry_run,
+                             reset_features=a.reset_feature)
     print(json.dumps(rep, indent=1, default=str))
 
 

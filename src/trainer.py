@@ -13,6 +13,19 @@ from .distill import _xgb_artifact_id
 
 
 class Trainer:
+    """Shared training engine used by both CLI and future harness integrations.
+
+    Update-target semantics (config `updates` vs `train_more_updates`):
+      - default (no `train_more_updates` key): `cfg["updates"]` is the TOTAL
+        update target — training runs while update_i < updates. A checkpoint
+        already at (or past) that number terminates immediately.
+      - if `cfg["train_more_updates"]` is set (positive int): the effective
+        target is computed AT RESUME TIME as update_i + train_more_updates
+        (e.g. "resume at 40000 + 8000 -> target 48000"). Use this to continue
+        a checkpoint that has already reached its total.
+      - a loud RuntimeError is raised if the effective target <= update_i
+        at start (raise `updates` or set `train_more_updates`).
+    """
     METRIC_VERSION = 3  # 2 = fair alpha; 3 = fair alpha + PER-TRADE purity
                         # (old path-waterfall purity measured the market
                         # regime, not the trader: buy-hold scored the same
@@ -171,6 +184,44 @@ class Trainer:
         return agg["alpha_mean_pct"], agg["purity"]
 
     # ---------- checkpoints ----------
+    def _rng_state(self):
+        """Global RNG state snapshot (resume fidelity). Coverage:
+        torch CPU (dist.sample / randperm when eager-CPU), python random,
+        numpy legacy global. CUDA generator state is captured too when a
+        CUDA context exists (dist.sample runs on the model's device during
+        GPU training). Per-env rollout rngs are NOT global — they are
+        re-derived deterministically from (seed, update_i, env idx)."""
+        st = {"torch": torch.get_rng_state(), "np": np.random.get_state(),
+              "py": random.getstate()}
+        if self.device.type == "cuda" and torch.cuda.is_initialized():
+            st["torch_cuda"] = torch.cuda.get_rng_state_all()
+        return st
+
+    def _restore_rng(self, rng):
+        """Restore the snapshot saved by _rng_state (tolerant: older
+        checkpoints without an 'rng' key resume exactly as before)."""
+        if not isinstance(rng, dict):
+            return False
+        try:
+            t = rng.get("torch")
+            if t is not None:
+                torch.set_rng_state(t.cpu() if torch.is_tensor(t) else t)
+            if rng.get("np") is not None:
+                np.random.set_state(rng["np"])
+            if rng.get("py") is not None:
+                random.setstate(rng["py"])
+            cuda = rng.get("torch_cuda")
+            if cuda is not None and self.device.type == "cuda" and \
+                    torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(
+                    [c.cpu() if torch.is_tensor(c) else c for c in cuda])
+            return True
+        except Exception as e:  # never block a resume on RNG bookkeeping
+            print(f"[rng] WARNING: RNG state not restored ({e}) — rollouts "
+                  "after this resume will not be bit-identical to an "
+                  "uninterrupted run", flush=True)
+            return False
+
     def _ckpt(self):
         ck = {"model": self.model.state_dict(), "optimizer": self.ppo.opt.state_dict(),
               "update": self.update_i, "best_val": self.best_val,
@@ -179,7 +230,8 @@ class Trainer:
               "feature_count": self.train_ds.feature_count,
               "state_dim": self.train_ds.feature_count + 5,
               "metric_version": self.METRIC_VERSION,
-              "eval_history": self.eval_records[-200:]}
+              "eval_history": self.eval_records[-200:],
+              "rng": self._rng_state()}
         # contract v2 section 5: schema-aware metadata so every consumer can
         # validate the input contract before loading weights
         names = self.train_ds.feature_names
@@ -202,7 +254,10 @@ class Trainer:
         return last_time
 
     def _load_checkpoint(self, path):
-        ck = torch.load(path, map_location=self.device)
+        # weights_only=False: our OWN checkpoint format carries config dicts
+        # and RNG state (numpy MT19937 tuples) — same default as
+        # ckpt.load_checkpoint; never point this at untrusted files.
+        ck = torch.load(path, map_location=self.device, weights_only=False)
         # strip/add torch.compile's _orig_mod. prefix via the shared compat
         # util (same logic must serve save-time and every reader)
         load_state_compat(self.model, ck["model"],
@@ -220,6 +275,7 @@ class Trainer:
         self.stable_val = ck.get("stable_val", -np.inf)
         self.adapt = ck.get("adapt", self.adapt)
         self.eval_records = ck.get("eval_history", [])
+        self._restore_rng(ck.get("rng"))
         if int(ck.get("metric_version", 1)) < self.METRIC_VERSION:
             # pre-fair checkpoints graded best/stable on the legacy full-episode
             # return — a different scale AND a different distribution. Their
@@ -283,13 +339,30 @@ class Trainer:
             os.remove(stop_file)  # clear stale stop request from previous session
         budget = time_budget_hours if time_budget_hours is not None else cfg.get("time_budget_hours", 0)
         deadline = time.time() + budget * 3600 if budget > 0 else None
+        # effective update target (see class docstring): `updates` is the
+        # TOTAL unless `train_more_updates` makes it relative to the resume
+        # point. Computed once, at start.
+        target = int(cfg["updates"])
+        more = cfg.get("train_more_updates")
+        if more:
+            target = self.update_i + int(more)
+            print(f"[updates] resume at {self.update_i} + train_more_updates "
+                  f"{int(more)} -> target {target}", flush=True)
+        if target <= self.update_i:
+            raise RuntimeError(
+                f"Nothing to train: effective target {target} <= current "
+                f"update {self.update_i}. Checkpoint {self.cfg['model_dir']}/"
+                f"latest.pt has already reached cfg['updates']="
+                f"{cfg['updates']}. To continue training, either raise "
+                f"cfg['updates'] in config (it is a TOTAL) or set "
+                f"cfg['train_more_updates'] (relative to the current update).")
         last_ckpt = time.time()
         val_hist = [r["alpha"] for r in self.eval_records]
         pur_hist = [r["purity"] for r in self.eval_records]  # restored across resumes now
         print(f"device={self.device} assets={len(self.train_ds.assets)} "
-              f"features={self.train_ds.feature_count}+5 updates={cfg['updates']} "
+              f"features={self.train_ds.feature_count}+5 updates={target} "
               f"budget={budget or 'inf'}h  (touch {stop_file} to stop safely)")
-        while self.update_i < cfg["updates"]:
+        while self.update_i < target:
             if os.path.exists(stop_file):
                 print(f"stop requested via {stop_file}; saving and exiting cleanly")
                 break
@@ -306,7 +379,7 @@ class Trainer:
             self.update_i += 1
             # LR schedule combined with adaptive scale (wave 1 anti-overfit)
             scheduled = self._lr(cfg["learning_rate"], cfg.get("lr_final_factor", .1),
-                                 self.update_i / cfg["updates"])
+                                 self.update_i / target)
             self.ppo.set_lr(scheduled * self.adapt["lr_scale"])
             vals = [e._value() for e in envs]
             trades = sum(e.trades for e in envs)
@@ -342,7 +415,7 @@ class Trainer:
                 row.append("")  # keep purity column aligned on non-eval rows
             with open(self.csv_path, "a", newline="") as fh:
                 csv.writer(fh).writerow(row)
-            print(f"update {self.update_i}/{cfg['updates']} portfolio={row[1]:.0f} "
+            print(f"update {self.update_i}/{target} portfolio={row[1]:.0f} "
                   f"val={row[10] if row[10] != '' else '-'} best={self.best_val:.2f}% "
                   f"stable={self.stable_val:.2f}% "
                   f"ent={stats.get('entropy')} kl={stats.get('approx_kl')} {row[9]}s", flush=True)

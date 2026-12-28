@@ -12,9 +12,20 @@ Stage A (training assets):
 
 Stage B (unseen, --unseen-symbols):
   same base features -> SAME frozen artifact (load + validate) ->
-  predict_with_artifact for ALL rows (valid from row 0: the final model is
-  causal for post-train data) -> same frozen scaler -> unseen manifest with
-  xgb_valid_idx = 0. Unseen data never touches any fitting step.
+  predict_with_artifact for ALL rows -> same frozen scaler -> unseen manifest.
+  TEMPORAL VALIDITY: the artifact is causally valid ONLY for timestamps
+  STRICTLY AFTER its metadata max_label_end_ts (the max label end over rows
+  actually included in the final refit). Per unseen asset,
+  xgb_valid_idx = first row index strictly after that cutoff (derived, NOT 0).
+  Rows before it are excluded from evaluation (excluded_rows in the manifest).
+  A missing cutoff (legacy artifact) = hard error — unseen evaluation is
+  unavailable; never silently 0. Unseen data never touches any fitting step.
+
+Manifest columns (every split): symbol, file, start_idx, end_idx,
+  xgb_valid_idx, xgb_artifact_id, xgb_cutoff_ts, valid_start_ts,
+  valid_end_ts, excluded_rows, valid_rows, feature_schema_version,
+  built_utc. (built_utc is the only non-deterministic column; all other
+  columns are byte-identical across rebuilds.)
 
 Determinism: same raw + config seed -> identical manifest bytes (integers
 and symbols only); the xgb artifact itself is seeded (tree_method=hist).
@@ -226,6 +237,51 @@ def _write_schema(processed_dir, feature_names, market_count, xgb_meta,
     return schema
 
 
+# ------------------------------------------------- temporal validity (B) --
+
+def derive_unseen_valid_idx(datetimes, cutoff_ts, symbol="?"):
+    """First row index whose datetime is STRICTLY AFTER the artifact's
+    max_label_end_ts (contract v2 temporal section).
+
+    Parameters
+    ----------
+    datetimes : Series/array of datetimes for ONE unseen asset (sorted
+        ascending, as produced by _load_raw).
+    cutoff_ts : artifact metadata max_label_end_ts (string/timestamp) — the
+        maximum label_end_ts over rows ACTUALLY included in the final refit.
+        None (legacy artifact) is a HARD ERROR: unseen evaluation is
+        unavailable — never silently 0.
+    symbol : for error messages only.
+
+    Returns int (the derived xgb_valid_idx). Raises RuntimeError when no
+    valid row exists (asset entirely at/before the cutoff) — do NOT relax
+    the cutoff.
+    """
+    if cutoff_ts is None:
+        raise RuntimeError(
+            f"{symbol}: artifact lacks max_label_end_ts (legacy artifact, "
+            "cross-asset temporal leakage risk): unseen evaluation is "
+            "UNAVAILABLE — rebuild the dataset; never xgb_valid_idx=0")
+    cutoff = pd.Timestamp(cutoff_ts)
+    if pd.isna(cutoff):
+        raise RuntimeError(
+            f"{symbol}: artifact max_label_end_ts unparseable: {cutoff_ts!r}")
+    ts = pd.to_datetime(pd.Series(datetimes), utc=True).reset_index(drop=True)
+    if not ts.is_monotonic_increasing:
+        raise RuntimeError(
+            f"{symbol}: datetimes not sorted ascending — cannot derive a "
+            "valid unseen boundary")
+    # side='right': first index with ts > cutoff (strictly after)
+    idx = int(ts.searchsorted(cutoff, side="right"))
+    if idx >= len(ts):
+        raise RuntimeError(
+            f"{symbol}: no row strictly after the artifact cutoff "
+            f"({cutoff_ts}) — the asset's entire history is at/before the "
+            "final refit's label window. NOT relaxing the cutoff: download "
+            "more history or mark the asset unseen-eligible later.")
+    return idx
+
+
 # ------------------------------------------------------------------ build --
 
 def build(raw_dir, processed_dir, train_frac=.70, val_frac=.15,
@@ -288,6 +344,28 @@ def build(raw_dir, processed_dir, train_frac=.70, val_frac=.15,
     else:
         print("USE_XGB_FEATURES=0: building 92-col SCHEMA v1-style dataset "
               "WITHOUT xgb columns (debugging only — not the training diet)")
+
+    # ---- manifest bookkeeping fields (contract v2 temporal section) -------
+    # computed ONCE here so train/validation/test/unseen manifests agree
+    built_utc = datetime.now(timezone.utc).isoformat()
+    schema_version = 2 if xgb_meta else 1
+    if xgb_meta is not None:
+        artifact_id_str = _artifact_id(xgb_meta)   # excludes created_utc
+        cutoff_ts_str = str(xgb_meta["max_label_end_ts"])
+        # NOTE: xgb_meta["generation_id"] is the CONFIG fingerprint (params+
+        # seed+horizon+fold_hours+max_train_rows+min_history) — a different,
+        # intentionally-narrower identity than artifact_id (which hashes the
+        # FULL metadata incl. data-derived bounds). No cross-equality here.
+    else:
+        artifact_id_str = ""     # diet build: no artifact exists
+        cutoff_ts_str = ""       # no xgb cutoff — columns stay but empty
+
+    def _ts_str(ts_all, i):
+        """ISO string of timestamp at index i (bounds-checked)."""
+        if i < 0 or i >= len(ts_all):
+            raise RuntimeError(f"timestamp index {i} out of range "
+                               f"(0, {len(ts_all)})")
+        return str(ts_all.iloc[int(i)])
 
     # ---- assemble the 94-col (or 92-col diet) frame per training asset
     prepared = []
@@ -360,39 +438,83 @@ def build(raw_dir, processed_dir, train_frac=.70, val_frac=.15,
         name = sym.replace("/", "_") + "_features.csv"
         _write_csv(processed_dir, name, raw, _scaled(feat),
                    list(feat.columns))
+        ts_all = pd.to_datetime(pd.Series(raw.datetime),
+                                utc=True).reset_index(drop=True)
         for split, s, e in [("train", 0, tr), ("validation", tr, va),
                             ("test", va, n)]:
+            # per-split temporal validity (contract v2 temporal section):
+            # valid rows are [max(s, xv), e); valid_start/end are their
+            # timestamps; excluded_rows counts rows inside the split that
+            # xgb validity excludes (warm-up prefix — train split only)
+            first_v = max(int(s), int(xv))
+            excluded = first_v - int(s)
             manifests[split].append({
                 "symbol": sym.replace("_", "/"), "file": name,
                 "start_idx": int(s), "end_idx": int(e),
-                "xgb_valid_idx": int(xv)})
+                "xgb_valid_idx": int(xv),
+                "xgb_artifact_id": artifact_id_str,
+                "xgb_cutoff_ts": cutoff_ts_str,
+                "valid_start_ts": _ts_str(ts_all, first_v),
+                "valid_end_ts": _ts_str(ts_all, e - 1),
+                "excluded_rows": int(excluded),
+                "valid_rows": int((e - s) - excluded),
+                "feature_schema_version": int(schema_version),
+                "built_utc": built_utc})
         schema_assets.append({
             "symbol": sym.replace("_", "/"),
             "splits": {"train": [0, int(tr)], "validation": [int(tr), int(va)],
                        "test": [int(va), int(n)]},
             "xgb_valid_idx": int(xv)})
 
-    # ---- Stage B: unseen assets — SAME frozen artifact, SAME scaler
+    # ---- Stage B: unseen assets — SAME frozen artifact, SAME scaler --------
+    # TEMPORAL VALIDITY (contract v2 temporal section): the final artifact's
+    # predictions are causally valid ONLY for timestamps STRICTLY AFTER
+    # max_label_end_ts (the max label end over rows ACTUALLY included in the
+    # final refit). xgb_valid_idx = first row strictly after it — NEVER 0.
+    # A missing cutoff (legacy artifact) = hard error here; fresh builds
+    # always carry it because fit_global_walkforward computes it from the
+    # actual fitting rows.
     if use_xgb:
         from .features.xgb_ensemble import predict_with_artifact
+        cutoff_ts = meta.get("max_label_end_ts")
+        if cutoff_ts is None:
+            raise RuntimeError(
+                "[Stage B] artifact metadata lacks max_label_end_ts — "
+                "unseen evaluation is UNAVAILABLE (cross-asset temporal "
+                "leakage risk). Rebuild the dataset; never xgb_valid_idx=0.")
+        artifact_id = _artifact_id(meta)
+        print(f"[Stage B] unseen validity starts strictly after "
+              f"max_label_end_ts={cutoff_ts}")
     for sym in sorted(unseen_feats):
         f, raw = unseen_raw[sym]
         feat = unseen_feats[sym]
+        n = len(raw)
         if use_xgb:
-            # final artifact is causal for post-train data: valid from row 0
+            xv = derive_unseen_valid_idx(raw.datetime, cutoff_ts, sym)
             sig = predict_with_artifact(final_models, feat)
             feat = pd.concat([feat, sig.reset_index(drop=True)], axis=1)
-        xv = 0  # final artifact is causal for post-train data
+        else:
+            xv = 0  # diet build has no xgb columns: everything valid
+        ts_all = pd.to_datetime(pd.Series(raw.datetime),
+                                utc=True).reset_index(drop=True)
         name = sym.replace("/", "_") + "_features.csv"
         _write_csv(processed_dir, name, raw, _scaled(feat),
                    list(feat.columns))
         manifests["unseen_test"].append({
             "symbol": sym.replace("_", "/"), "file": name, "start_idx": 0,
-            "end_idx": int(len(raw)), "xgb_valid_idx": 0})
+            "end_idx": int(n), "xgb_valid_idx": int(xv),
+            "xgb_artifact_id": artifact_id_str,
+            "xgb_cutoff_ts": cutoff_ts_str,
+            "valid_start_ts": _ts_str(ts_all, int(xv)),
+            "valid_end_ts": _ts_str(ts_all, n - 1),
+            "excluded_rows": int(xv),          # rows 0..xv-1 are pre-cutoff
+            "valid_rows": int(n - xv),
+            "feature_schema_version": int(schema_version),
+            "built_utc": built_utc})
         schema_assets.append({
             "symbol": sym.replace("_", "/"),
-            "splits": {"unseen_test": [0, int(len(raw))]},
-            "xgb_valid_idx": 0})
+            "splits": {"unseen_test": [0, int(n)]},
+            "xgb_valid_idx": int(xv)})
 
     for split, rows in manifests.items():
         path = os.path.join(processed_dir, f"{split}_manifest.csv")
@@ -405,7 +527,8 @@ def build(raw_dir, processed_dir, train_frac=.70, val_frac=.15,
     pkgs = xgb_meta["package_versions"] if xgb_meta else _pkg_versions()
     if xgb_meta:
         xgb_meta = dict(xgb_meta)
-        xgb_meta["artifact_id"] = _artifact_id(xgb_meta)
+        # same id the manifests carry (deterministic; excludes created_utc)
+        xgb_meta["artifact_id"] = artifact_id_str
     _write_schema(processed_dir, list(prepared[0][3].columns),
                   prepared[0][3].shape[1], xgb_meta, schema_assets, pkgs)
     with open(os.path.join(processed_dir, "meta.json"), "w") as fh:

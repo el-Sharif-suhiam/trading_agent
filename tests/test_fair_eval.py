@@ -86,13 +86,18 @@ def test_sample_starts_respects_margin_and_is_deterministic():
 
 def test_fair_eval_is_batch_size_invariant():
     """The single most brittle part of batched eval is hidden-state slicing.
-    Same segments, same model: batch=1 and batch=8 MUST agree bit-for-bit."""
+    Same segments, same model: batch=1 and batch=8 MUST agree bit-for-bit.
+    (UPDATED 2026-12-28 for the non-overlapping placement: assets are now
+    long enough for 3 non-overlapping 512-step blocks each — the old short
+    assets only fit the legacy overlapped path.)"""
     cfg = _cfg()
-    assets = [_asset(11), _asset(12)]
+    assets = [_asset(11, n=3600), _asset(12, n=3600)]
     r1 = run_segments(_small_model(), assets, cfg, torch.device("cpu"),
                       per_asset=3, seed=5, batch_size=1)
     r8 = run_segments(_small_model(), assets, cfg, torch.device("cpu"),
                       per_asset=3, seed=5, batch_size=8)
+    assert r1["segment_overlap"] == 0, \
+        "non-overlapping placement must produce zero candle-sharing pairs"
     for s1, s2 in zip(r1["segments"], r8["segments"]):
         assert s1["symbol"] == s2["symbol"] and s1["start"] == s2["start"]
         assert s1["model_ret"] == pytest.approx(s2["model_ret"], abs=1e-6)
@@ -101,15 +106,18 @@ def test_fair_eval_is_batch_size_invariant():
 
 def test_fair_eval_alpha_is_model_vs_buyhold_on_same_candles():
     """alpha must be model return minus buy-hold measured on the SAME window —
-    this is the definition that stops exams from rewarding lucky bull markets."""
+    this is the definition that stops exams from rewarding lucky bull markets.
+    (UPDATED 2026-12-28: asset long enough for 2 non-overlapping blocks;
+    alpha remains a RETURN-DIFFERENCE measure, never prediction accuracy.)"""
     cfg = _cfg()
-    res = run_segments(_small_model(), [_asset(21)], cfg, torch.device("cpu"),
-                       per_asset=2, seed=9)
+    res = run_segments(_small_model(), [_asset(21, n=3000)], cfg,
+                       torch.device("cpu"), per_asset=2, seed=9)
     for s in res["segments"]:
         assert s["alpha"] == pytest.approx(s["model_ret"] - s["bh_ret"], abs=1e-7)
     agg = res["aggregate"]
     assert agg["n_segments"] == 2
-    for k in ("alpha_mean_pct", "alpha_t", "purity", "beat_buyhold"):
+    for k in ("alpha_mean_pct", "alpha_t", "purity", "beat_buyhold",
+              "asset_alpha_t", "n_assets", "segment_overlap"):
         assert k in agg
 
 

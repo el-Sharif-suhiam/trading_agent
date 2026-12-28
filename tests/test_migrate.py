@@ -16,7 +16,8 @@ from src.model.agent import TradingAgent
 from src.model.ckpt import CheckpointCompatError, load_checkpoint
 from src.model.migrate import (LEGACY_STATE_NAMES, LEGACY_XGB_TAIL,
                                XGB_RENAME, build_column_map,
-                               legacy_market_names, migrate_checkpoint)
+                               legacy_market_names, migrate_checkpoint,
+                               resolve_reset_indices)
 
 BASE = [f"base_{i}" for i in range(92)]
 NEW_MARKET = BASE + ["xgb_dir_24", "xgb_vol_24"]
@@ -193,3 +194,102 @@ def test_migrate_real_checkpoints(name):
             if pidx != 0:
                 assert torch.equal(entry["exp_avg"],
                                    old_opt["state"][pidx]["exp_avg"]), pidx
+
+
+# ---- ablation variant B: --reset-feature (xgb_vol_24 stale-meaning fix) ----
+
+def _migrate_both(tmp, reset=None):
+    """Variant A (reset=None) vs variant B (reset given) from the same
+    source; returns (ck_a, ck_b, report_b)."""
+    ck, _ = _legacy_state()
+    src = os.path.join(tmp, "legacy.pt")
+    torch.save(ck, src)
+    outs = []
+    for tag, r in (("a", None), ("b", reset)):
+        out = os.path.join(tmp, f"out_{tag}.pt")
+        migrate_checkpoint(src, out, NEW_MARKET, SMALL_CFG,
+                           old_processed=None, xgb_artifact_id="testsha1",
+                           reset_features=r)
+        outs.append(torch.load(out, map_location="cpu", weights_only=False))
+    return outs[0], outs[1]
+
+
+def test_reset_only_named_tensor_differs():
+    """Variant A vs B: ONLY encoder.0.weight (and its optimizer momentum)
+    may differ — every other tensor bit-identical."""
+    with tempfile.TemporaryDirectory() as td:
+        ck_a, ck_b = _migrate_both(td, reset=["xgb_vol_24"])
+        # model tensors: all identical except the sliced encoder input
+        for k in ck_a["model"]:
+            a, b = ck_a["model"][k], ck_b["model"][k]
+            if k == "encoder.0.weight":
+                assert not torch.equal(a, b)
+            else:
+                assert torch.equal(a, b), f"variant B touched {k}"
+        # optimizer tensors identical except the encoder's momentum pair
+        i_enc = [i for i, e in ck_a["optimizer"]["state"].items()
+                 if e["exp_avg"].shape == (32, 99)][0]
+        assert set(ck_a["optimizer"]["state"]) == set(ck_b["optimizer"]["state"])
+        for pidx in ck_a["optimizer"]["state"]:
+            for key in ("exp_avg", "exp_avg_sq"):
+                a = ck_a["optimizer"]["state"][pidx].get(key)
+                b = ck_b["optimizer"]["state"][pidx].get(key)
+                if a is None and b is None:
+                    continue
+                if pidx == i_enc:
+                    assert not torch.equal(a, b), key
+                else:
+                    assert torch.equal(a, b), f"opt momentum {pidx}.{key}"
+
+
+def test_reset_zeroes_weights_and_momentum_at_name_indices():
+    with tempfile.TemporaryDirectory() as td:
+        ck_a, ck_b = _migrate_both(td, reset=["xgb_vol_24"])
+        vol_idx = NEW_MARKET.index("xgb_vol_24")          # 93, by NAME
+        dir_idx = NEW_MARKET.index("xgb_dir_24")          # 92 — must survive
+        W = ck_b["model"]["encoder.0.weight"]
+        assert bool((W[:, vol_idx] == 0.0).all())
+        assert bool((W[:, dir_idx] != 0.0).any())         # neighbor untouched
+        assert torch.equal(W[:, dir_idx], ck_a["model"]["encoder.0.weight"][:, dir_idx])
+        # bias untouched
+        assert torch.equal(ck_a["model"]["encoder.0.bias"],
+                           ck_b["model"]["encoder.0.bias"])
+        # momentum zeroed EXACTLY at the same indices, elsewhere == variant A
+        i_enc = [i for i, e in ck_a["optimizer"]["state"].items()
+                 if e["exp_avg"].shape == (32, 99)][0]
+        for key in ("exp_avg", "exp_avg_sq"):
+            m_a = ck_a["optimizer"]["state"][i_enc][key]
+            m_b = ck_b["optimizer"]["state"][i_enc][key]
+            assert bool((m_b[:, vol_idx] == 0.0).all()), key
+            mask = torch.ones(99, dtype=torch.bool); mask[vol_idx] = False
+            assert torch.equal(m_b[:, mask], m_a[:, mask]), key
+        # momentum was non-zero at that column BEFORE the reset (7.0 sentinel)
+        assert bool((m_a[:, vol_idx] != 0.0).all()), \
+            "test invalid: sentinel momentum must be non-zero pre-reset"
+
+
+def test_reset_lookup_by_name_not_position():
+    """xgb_vol_24 sits at index 93; xgb_dir_24 at 92. Resetting by name must
+    hit 93 (and never 92) even though both are xgb columns."""
+    assert NEW_MARKET.index("xgb_vol_24") == 93
+    assert NEW_MARKET.index("xgb_dir_24") == 92
+    assert resolve_reset_indices(NEW_MARKET, ["xgb_vol_24"]) == [93]
+    assert resolve_reset_indices(NEW_MARKET, ["xgb_vol_24", "xgb_dir_24"]) == [92, 93]
+    # a feature at the same position under a different name must NOT resolve
+    shuffled = list(NEW_MARKET)
+    shuffled[93] = "imposter_93"
+    with pytest.raises(CheckpointCompatError, match="not found in the new feature_names"):
+        resolve_reset_indices(shuffled, ["xgb_vol_24"])
+
+
+def test_reset_rejects_base_and_state_columns():
+    with tempfile.TemporaryDirectory() as td:
+        ck, _ = _legacy_state()
+        src = os.path.join(td, "legacy.pt")
+        torch.save(ck, src)
+        out = os.path.join(td, "out.pt")
+        for bad in (NEW_MARKET[0], "position", "pnl", "frame", "unknown_feat"):
+            with pytest.raises(CheckpointCompatError, match="not a v2 xgb feature"):
+                migrate_checkpoint(src, out, NEW_MARKET, SMALL_CFG,
+                                   old_processed=None, reset_features=[bad])
+        assert not os.path.exists(out)  # nothing written on rejection

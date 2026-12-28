@@ -44,6 +44,8 @@ neural agent decides how to use them; no trading rule is ever forced.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -203,9 +205,14 @@ def fit_global_walkforward(assets, cfg=None, horizon=None):
     final_models : {"dir_model", "vol_model", "feature_names", "vol_threshold",
                     "horizon"}
     metadata : seed, params, horizon, fold_hours, folds (per-fold start_ts /
-          end_ts / n_train_rows / skipped / threshold / reason), n_final_rows,
-          feature_names, threshold, schema_version=2, package_versions,
-          xgb_valid_idx per asset, created_utc.
+          end_ts / n_train_rows / skipped / threshold / max_label_end_ts /
+          reason), n_final_rows, feature_names, input_feature_names,
+          threshold, schema_version=2, package_versions,
+          -- temporal validity (computed from ACTUAL fitting rows, never manual):
+          train_start_ts, train_cutoff_ts, max_label_end_ts (strictly after the
+          last label included in the final refit), training_assets,
+          target_definitions, purge_rule, training_config_fingerprint (=generation_
+          id), xgb_valid_idx per asset, created_utc.
     """
     c = _cfg(cfg)
     if horizon is not None:
@@ -332,6 +339,21 @@ def fit_global_walkforward(assets, cfg=None, horizon=None):
     dir_model = _fit_one(params, X_all, yd_all)
     vol_model = _fit_one(params, X_all, (fv_all > final_thr).astype("int64"))
 
+    # ---- temporal validity, computed from the ACTUAL fitting rows ---------
+    # NEVER manual constants: every value below is derived from the rows that
+    # entered the final refit (contract v2 section 3.1 / temporal section).
+    included = [a["label_end_ts"].iloc[idx] for a, idx in final_parts if len(idx)]
+    if not included:
+        raise ValueError("final refit: no eligible rows at all")
+    max_label_end = pd.concat(included).max()
+    train_start = min(a["ts"].iloc[0] for a in A)
+    # hash the SAME params dict the metadata exposes (verbosity stripped) so
+    # the fingerprint is reproducible from metadata alone
+    fingerprint = _config_fingerprint(
+        params={k: v for k, v in params.items() if k != "verbosity"},
+        seed=c["xgb_random_seed"], horizon=H,
+        fold_hours=fold_hours, max_train_rows=max_rows, min_history=min_hist)
+
     xgb_valid_idx = {}
     for a in A:
         col = oof[a["symbol"]][FEATURE_NAMES[0]].values
@@ -362,11 +384,44 @@ def fit_global_walkforward(assets, cfg=None, horizon=None):
         "input_feature_names": list(cols0),
         "threshold": final_thr,
         "xgb_valid_idx": xgb_valid_idx,
+        # ---- temporal validity (section 3.1) ------------------------------
+        # train_start_ts / train_cutoff_ts / max_label_end_ts are computed
+        # from the rows ACTUALLY included in the final refit -- never manual
+        # constants. Unseen evaluation is valid ONLY strictly AFTER
+        # max_label_end_ts (dataset.py Stage B enforces this).
+        "train_start_ts": train_start.isoformat(),
+        "train_cutoff_ts": min_train_end.isoformat(),
+        "max_label_end_ts": max_label_end.isoformat(),
+        "training_assets": sorted(a["symbol"] for a in A),
+        "target_definitions": {
+            "y_dir": "1 if close[t+H] > close[t] else 0 (NaN for last H rows)",
+            "y_vol": ("std (ddof=1) of hourly log-returns t+1..t+H; "
+                      "high-vol label = fwd_vol > median of the fold-eligible "
+                      "targets (final refit: median of ALL eligible targets)"),
+        },
+        "purge_rule": ("label_end_ts(t) = ts(t + HORIZON); a row is eligible "
+                       "for a fold / the final refit iff its label FULLY "
+                       "MATURED STRICTLY BEFORE the fold start / min train "
+                       "end (strict inequality, tz-aware)"),
+        "training_config_fingerprint": fingerprint,
+        "generation_id": fingerprint,
         "schema_version_note": "targets y_dir/fwd_vol per contract v2 section 1",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "package_versions": _pkg_versions(),
     }
     return oof, final_models, metadata
+
+
+def _config_fingerprint(params, seed, horizon, fold_hours, max_train_rows,
+                        min_history):
+    """sha1 identity of the training configuration (+ data-derived bounds
+    via the caller's metadata, not here). Deterministic across runs."""
+    blob = json.dumps(
+        {"params": params, "seed": int(seed), "horizon": int(horizon),
+         "fold_hours": int(fold_hours), "max_train_rows": int(max_train_rows),
+         "min_history": int(min_history)},
+        sort_keys=True, default=str).encode()
+    return hashlib.sha1(blob).hexdigest()
 
 
 def _pkg_versions():
@@ -422,7 +477,7 @@ def save_global_artifact(path, models, metadata):
     return path
 
 
-def _validate_metadata(metadata):
+def _validate_metadata(metadata, require_cutoff=True):
     if not isinstance(metadata, dict):
         raise FeatureSchemaError("artifact metadata is not a dict")
     if metadata.get("schema_version") != SCHEMA_VERSION:
@@ -436,10 +491,43 @@ def _validate_metadata(metadata):
     if fn != FEATURE_NAMES:
         raise FeatureSchemaError(
             f"feature_names mismatch: expected {FEATURE_NAMES}, got {fn!r}")
+    # ---- temporal validity (section 3.1) --------------------------------
+    if "max_label_end_ts" not in metadata or metadata["max_label_end_ts"] is None:
+        if require_cutoff:
+            raise FeatureSchemaError(
+                "artifact metadata lacks max_label_end_ts (legacy artifact "
+                "built before the temporal-validity requirement): the "
+                "causal cutoff is UNKNOWN, so unseen/evaluation use is "
+                "UNAVAILABLE. Rebuild the dataset, or load explicitly with "
+                "load_global_artifact(path, require_cutoff=False) and fail "
+                "loudly on cutoff=None -- never assume a cutoff.")
+        metadata["max_label_end_ts"] = None  # explicit legacy marker
+    else:
+        try:
+            ts = pd.Timestamp(metadata["max_label_end_ts"])
+        except (TypeError, ValueError) as e:
+            raise FeatureSchemaError(
+                f"max_label_end_ts unparseable: "
+                f"{metadata['max_label_end_ts']!r} ({e})") from e
+        if pd.isna(ts):
+            raise FeatureSchemaError(
+                f"max_label_end_ts is NaT -- invalid artifact metadata")
+    return metadata
 
 
-def load_global_artifact(path):
-    """Load + validate. Raises FeatureSchemaError on any mismatch."""
+def load_global_artifact(path, require_cutoff=True):
+    """Load + validate. Raises FeatureSchemaError on any mismatch.
+
+    require_cutoff=True (DEFAULT): the artifact MUST carry a valid
+    max_label_end_ts (the causal cutoff of its final refit). Artifacts
+    missing it are legacy and rejected loudly.
+
+    require_cutoff=False (EXPLICIT legacy compatibility path only): a
+    missing cutoff is returned as metadata["max_label_end_ts"] = None.
+    Callers feeding unseen evaluation MUST treat cutoff=None as
+    "unseen evaluation unavailable" and FAIL LOUDLY -- never silently
+    assume a cutoff (e.g. 0 or 'beginning of time').
+    """
     import joblib
     if not os.path.exists(path):
         raise FeatureSchemaError(f"xgb artifact not found: {path}")
@@ -449,5 +537,5 @@ def load_global_artifact(path):
         raise FeatureSchemaError(f"xgb artifact unreadable: {path} ({e})") from e
     if not (isinstance(blob, dict) and "metadata" in blob and "models" in blob):
         raise FeatureSchemaError(f"xgb artifact malformed: {path}")
-    _validate_metadata(blob["metadata"])
+    _validate_metadata(blob["metadata"], require_cutoff=require_cutoff)
     return blob["models"], blob["metadata"]

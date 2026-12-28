@@ -231,6 +231,103 @@ def validate_ckpt_metadata(ck, model=None):
     return problems
 
 
+# ---------- checkpoint inventory (no model needed) ----------
+
+def inspect_checkpoint(path, map_location="cpu"):
+    """Full metadata inventory of a checkpoint file WITHOUT building a model.
+
+    Returns a plain dict (JSON-safe):
+      path, size_bytes, update, arch_version, arch_config,
+      feature_schema_version, feature_names_count, state_dim,
+      has_optimizer, optimizer (param_groups summary + n state entries),
+      xgb_artifact_id, loadable (bool), load_error (str, when not loadable).
+
+    "loadable" here = the file parses with torch.load and carries a
+    'model' state_dict. NOTE: it does NOT verify the weights against a
+    target architecture — use load_checkpoint() for that.
+    """
+    import os
+    import torch
+    info = {"path": str(path), "size_bytes": None, "update": None,
+            "arch_version": None, "arch_config": None,
+            "feature_schema_version": None, "feature_names_count": None,
+            "state_dim": None, "has_optimizer": False, "optimizer": None,
+            "xgb_artifact_id": None, "loadable": False, "load_error": None}
+    try:
+        info["size_bytes"] = int(os.path.getsize(path))
+    except OSError as e:
+        info["load_error"] = f"cannot stat file: {e}"
+        return info
+    try:
+        ck = torch.load(path, map_location=map_location, weights_only=False)
+    except Exception as e:  # any unpickle / corruption -> report, don't raise
+        info["load_error"] = f"torch.load failed: {type(e).__name__}: {e}"
+        return info
+    if not isinstance(ck, dict) or not isinstance(ck.get("model", ck.get("state_dict")), dict):
+        info["load_error"] = ("file loaded but is not a checkpoint dict with a "
+                              "'model' state_dict")
+        return info
+    info["loadable"] = True
+
+    info["update"] = ck.get("update")
+    info["arch_version"] = ck.get("arch_version")
+    info["arch_config"] = ck.get("arch_config")
+    info["feature_schema_version"] = ck.get("feature_schema_version")
+    names = ck.get("feature_names")
+    if isinstance(names, (list, tuple)):
+        info["feature_names_count"] = len(names)
+    info["state_dim"] = ck.get("state_dim")
+    info["xgb_artifact_id"] = ck.get("xgb_artifact_id")
+
+    opt = ck.get("optimizer")
+    if isinstance(opt, dict):
+        info["has_optimizer"] = True
+        groups = []
+        for g in opt.get("param_groups", []):
+            groups.append({
+                "lr": g.get("lr"),
+                "betas": list(g["betas"]) if isinstance(g.get("betas"), (list, tuple)) else g.get("betas"),
+                "weight_decay": g.get("weight_decay"),
+                "n_params": len(g.get("params", [])),
+            })
+        info["optimizer"] = {
+            "param_groups": groups,
+            "n_state_entries": len(opt.get("state", {})),
+        }
+    return info
+
+
+def _print_inventory(infos):
+    """Human-readable table for a list of inspect_checkpoint results."""
+    cols = [("path", 30), ("update", 7), ("arch", 12), ("schema", 7),
+            ("names", 6), ("state_dim", 9), ("opt", 4), ("states", 7),
+            ("xgb_id", 12), ("loadable", 8), ("size_MB", 8)]
+    print(" | ".join(c.ljust(w) for c, w in cols))
+    print("-+-".join("-" * w for _, w in cols))
+    for inf in infos:
+        opt = inf.get("optimizer") or {}
+        lr = None
+        wds = set()
+        for g in opt.get("param_groups", []):
+            if lr is None:
+                lr = g.get("lr")
+            wds.add(g.get("weight_decay"))
+        xid = inf.get("xgb_artifact_id") or ""
+        print(" | ".join([
+            str(inf["path"]).ljust(30),
+            str(inf.get("update")).ljust(7),
+            str(inf.get("arch_version")).ljust(12),
+            str(inf.get("feature_schema_version")).ljust(7),
+            str(inf.get("feature_names_count")).ljust(6),
+            str(inf.get("state_dim")).ljust(9),
+            ("Y" if inf.get("has_optimizer") else "n").ljust(4),
+            str(opt.get("n_state_entries", "")).ljust(7),
+            (xid[:10] + "…" if len(xid) > 11 else xid).ljust(12),
+            ("OK" if inf.get("loadable") else "FAIL").ljust(8),
+            (f"{inf.get('size_bytes', 0) / 1e6:.1f}" if inf.get("size_bytes") else "").ljust(8),
+        ]))
+
+
 # ---------- full-file loader ----------
 
 def load_checkpoint(model, path, map_location="cpu", weights_only=False,
@@ -279,3 +376,23 @@ def load_checkpoint(model, path, map_location="cpu", weights_only=False,
                 raise CheckpointCompatError(msg)
             warnings.warn(msg, stacklevel=2)
     return ck
+
+
+def main():
+    """CLI: python -m src.model.ckpt inspect models/latest.pt [more paths...]"""
+    import argparse
+    p = argparse.ArgumentParser(description="Checkpoint inventory (no model build)")
+    p.add_argument("cmd", choices=["inspect"], help="subcommand")
+    p.add_argument("paths", nargs="+", help="checkpoint files to inspect")
+    p.add_argument("--json", action="store_true", help="emit raw JSON")
+    a = p.parse_args()
+    infos = [inspect_checkpoint(p) for p in a.paths]
+    if a.json:
+        import json
+        print(json.dumps(infos, indent=1, default=str))
+    else:
+        _print_inventory(infos)
+
+
+if __name__ == "__main__":
+    main()
